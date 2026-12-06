@@ -1,0 +1,3 @@
+# Elgato 4K60 Pro MK.1 (mz0380): use our own profile set for the sound card,
+# otherwise PipeWire/PulseAudio only offer "Off"/"Pro Audio".
+SUBSYSTEM=="sound", ACTION=="change", KERNEL=="card*", SUBSYSTEMS=="pci", ATTRS{vendor}=="0x12ab", ATTRS{device}=="0x0371", ENV{ACP_PROFILE_SET}="mz0380-hdmi.conf", ENV{PULSE_PROFILE_SET}="mz0380-hdmi.conf"

@@ -1,0 +1,198 @@
+# mz0380 – Linux driver for the Elgato Game Capture 4K60 Pro **MK.1**
+
+A V4L2 + ALSA kernel driver for the first generation of the Elgato 4K60 Pro
+(PCI ID `12ab:0371`, YUAN "MZ0380"). With it the card works in OBS, ffmpeg and
+any other V4L2/PipeWire application – picture and HDMI audio, up to 3840×2160 @ 60 Hz.
+
+> **Status: experimental.** Tested on one card, one machine. It works well there
+> (see *Test results*), but please read *Requirements* and *Known limitations* first.
+
+The newer 4K60 Pro **MK.2** and 4K Pro (`12ab:0710`) are a different chip and are
+handled by [sc0710](https://github.com/Nakildias/sc0710), not by this driver.
+
+## Is this my card?
+
+```
+$ lspci -nn | grep 12ab
+08:00.0 Multimedia controller [0480]: YUAN High-Tech Development Co., Ltd. Device [12ab:0371]
+09:00.0 Multimedia controller [0480]: YUAN High-Tech Development Co., Ltd. Device [12ab:0371]
+0a:00.0 Multimedia controller [0480]: YUAN High-Tech Development Co., Ltd. Device [12ab:0371]
+0b:00.0 Multimedia controller [0480]: YUAN High-Tech Development Co., Ltd. Device [12ab:0371]
+```
+
+Four functions `12ab:0371` behind a Pericom PCIe switch = MK.1. The card is
+really four small ARM SoCs; each one captures a vertical quarter of the picture.
+The driver joins the four stripes into one frame.
+
+## What works
+
+| | |
+|---|---|
+| Video | `/dev/videoN`, YUV 4:2:0 (I420), BT.709 limited range, size follows the HDMI source |
+| Tested modes | 2560×1440 @ 60, 3840×2160 @ 60 (with this driver); the card also reported 1080p60/120 and 2160p30 correctly in earlier protocol tests |
+| Audio | ALSA capture device "Elgato 4K60 Pro MK.1", 48 kHz, 16 bit, stereo |
+| PipeWire | source "Elgato 4K60 Pro MK.1 HDMI" (with the included profile, see below) |
+| Format change | detected, stream stopped at once, new format announced after 3 s of stable signal (`V4L2_EVENT_SOURCE_CHANGE`) |
+| DV timings | `QUERY_DV_TIMINGS`, `G_DV_TIMINGS` report the incoming mode |
+| Reload | `rmmod` / `modprobe` works without power cycle |
+
+## Requirements
+
+* **An active IOMMU with DMA translation (AMD-Vi or Intel VT-d). The driver refuses to load without it.**
+  Reason: when bus mastering is enabled, the card firmware writes once to bus address
+  `0x60000000`. With the IOMMU this write is blocked (you will see one harmless
+  `IO_PAGE_FAULT … address=0x60000000` per function, only on the first load after power-on).
+  Without an IOMMU it would overwrite real memory of your computer.
+  Check: `cat /sys/kernel/iommu_groups/*/type` should show `DMA` or `DMA-FQ` (not `identity`).
+  Most current distributions enable this by default on AMD; on Intel you may need `intel_iommu=on`.
+  The module parameter `allow_no_iommu=1` overrides the check – **don't**, unless you know what you are doing.
+* Card firmware **30.85** (what Elgato's Windows driver 1.1.0.194 installs). Other versions are refused;
+  the driver never flashes the card.
+* Kernel headers and DKMS. Tested on Debian 13 (kernel 6.12, gcc); also builds on 7.3 (CachyOS, clang).
+* Secure Boot: modules must be signed. DKMS can do this with a MOK key (see below).
+
+## Installation
+
+```sh
+# 1. Tools
+sudo apt install dkms linux-headers-$(uname -r)     # Debian/Ubuntu; use your distro's equivalent
+
+# 2. Secure Boot only: create and enroll the DKMS signing key (once per machine)
+sudo dkms generate_mok          # creates /var/lib/dkms/mok.{key,pub} if missing
+sudo mokutil --import /var/lib/dkms/mok.pub
+#    → choose a one-time password, reboot, in the blue MokManager screen:
+#      "Enroll MOK" → "Continue" → "Yes" → password → "Reboot"
+#      (the screen waits only ~10 s for a key press)
+mokutil --test-key /var/lib/dkms/mok.pub   # should say "is already enrolled"
+
+# 3. Driver
+sudo cp -r mz0380 /usr/src/mz0380-0.1       # this directory
+sudo dkms install mz0380/0.1
+
+# 4. Audio profile for PipeWire / PulseAudio (otherwise only "Off"/"Pro Audio" is offered)
+sudo install -m644 mz0380-hdmi.conf /usr/share/alsa-card-profile/mixer/profile-sets/   # PipeWire
+sudo install -m644 mz0380-hdmi.conf /usr/share/pulseaudio/alsa-mixer/profile-sets/     # only if you run PulseAudio
+sudo install -m644 90-mz0380.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+
+# 5. Load
+sudo modprobe mz0380
+sudo dmesg | grep mz0380
+```
+
+Expected messages:
+
+```
+mz0380 0000:08:00.0: main function: firmware 30.85, status 0xaaaaaaaa
+mz0380 0000:09:00.0: secondary function: firmware 30.85, status 0xaaaaaaaa
+...
+mz0380 0000:08:00.0: ready: video2, audio yes
+mz0380 0000:08:00.0: signal: 3840x2160@60 (total 4400x2250, flags 0x10)
+```
+
+After installation the module loads automatically at boot. To test by hand first, block that with
+`echo "blacklist mz0380" | sudo tee /etc/modprobe.d/mz0380.conf` and load it with `modprobe`.
+
+Starting the driver resets the card's HDMI input. Your graphics card may see a short hotplug:
+the screen connected through the card can go black for a few seconds and your desktop may
+switch to the monitor's preferred resolution.
+
+### Updating
+
+`dkms install --force` does **not** rebuild – it reinstalls the old build. Use:
+
+```sh
+sudo dkms remove mz0380/0.1 --all
+sudo cp -r mz0380/* /usr/src/mz0380-0.1/
+sudo dkms install mz0380/0.1
+sudo rmmod mz0380 && sudo modprobe mz0380
+```
+
+If `rmmod` says "Module is in use", close OBS and anything else using the card.
+
+### Uninstall
+
+```sh
+sudo rmmod mz0380
+sudo dkms remove mz0380/0.1 --all
+sudo rm -r /usr/src/mz0380-0.1 /etc/udev/rules.d/90-mz0380.rules \
+           /usr/share/alsa-card-profile/mixer/profile-sets/mz0380-hdmi.conf
+sudo udevadm control --reload
+```
+
+## Usage
+
+### OBS
+
+* **Video:** Sources → + → *Video Capture Device (V4L2)* → device *Elgato 4K60 Pro MK.1*.
+  Video format *YUV 4:2:0*, colour range *Limited*.
+  Recommended: Settings → Advanced → Colour space *Rec. 709*, range *Limited*;
+  Settings → Video → base resolution = source resolution, 60 FPS.
+* **Audio:** Sources → + → *Audio Input Capture (PulseAudio)* → *Elgato 4K60 Pro MK.1 HDMI*.
+  (Not *Audio Output Capture* and not *Desktop Audio* – those record what your PC plays, not the card.)
+* **After the source changes its resolution** OBS keeps waiting for the old size and shows black.
+  Select another device in the source properties and back again (or re-add the source).
+  Hiding/showing the source (eye icon) is not enough.
+
+### ffmpeg / command line
+
+```sh
+ffmpeg -f v4l2 -i /dev/video2 -frames:v 120 -c:v rawvideo test.nut      # 2 s of video
+arecord -D hw:MK1 -f S16_LE -r 48000 -c 2 -d 5 test.wav                  # 5 s of audio
+ffplay -f v4l2 -i /dev/video2 -vf setparams=colorspace=bt709:range=tv    # live view
+```
+
+The video device can only be streamed by one program at a time; the audio device can be
+open while video is streaming (and vice versa).
+
+## Known limitations
+
+* **No suspend / hibernate while the driver is loaded.** The card's SoCs do not survive power
+  state D3 or a PCI bus reset: afterwards they stop answering until the PC is switched off completely.
+  The driver therefore keeps the card in D0, disables all reset methods and blocks system suspend
+  (suspend fails with "suspend is not supported with the MK.1").
+* **After the card was used by VFIO** (VM passthrough) or reset in any other way, a full power cycle
+  is needed before this driver can talk to it again ("card does not respond (command 1)").
+* Format change needs the application to restart streaming (see OBS above). The driver itself handles it.
+* Only firmware 30.85 is accepted.
+* Only progressive modes; interlaced input and HDR were not tested. HDCP-protected sources were not tested.
+* The card's HDMI output (pass-through) works independently of the driver; its EDID is what your
+  graphics card sees, so the monitor connected to the output decides which modes are offered.
+* Audio: only the HDMI stereo stream (48 kHz). Other sample rates were not tested.
+* Timestamps are taken when the frame is complete in the driver (all four stripes), not from the card.
+
+## Test results (2026-12-06, Debian 13, kernel 6.12.118, Ryzen 7 5700X, X570, card in chipset slot)
+
+| Test | Result |
+|---|---|
+| Load, all four functions, firmware check | OK, ready after 1.4 s |
+| ffmpeg 2560×1440 @ 60 | 120/120 frames |
+| OBS, 1440p60 source, 31 min recording (1080p60 x264 + AAC) | 110 984 frames, no gap, audio to the end |
+| OBS, 2160p60 source, 13 min recording | 45 454 frames, no gap; every function exactly 60.00 frames/s, audio 23.44 blocks/s (= 48 kHz) |
+| Audio content | test tone audible and level shown in OBS; in the user-space prototype (same buffer handling) a 440 Hz / 1000 Hz tone was reproduced sample-exact, L/R correct, no gaps |
+| Lip sync, latency to monitor | no visible offset; latency to OBS preview at the threshold of perception |
+| Format change 1440p ↔ 2160p while streaming | detected, stream restarted (application must reopen) |
+| `rmmod` + `modprobe` | works without power cycle |
+| CPU load during 4K60 capture + OBS | load average 1.5–3.2 on 16 threads |
+
+## How this driver was made
+
+There is no documentation for the MK.1. The protocol was worked out by
+
+1. static analysis of Elgato's Windows driver (`eMZ0380.X64.SYS`) and of the card firmware
+   (`ep.ko` on the card side),
+2. passing the card to a Windows VM (VFIO) with a patched QEMU that logged every register access
+   of the official driver – including a quirk that fixes the card's BAR address window for the VM,
+3. a user-space VFIO prototype (Python) that reproduced capture natively,
+4. this kernel driver, which follows the prototype command by command.
+
+Only commands that the Windows driver uses in normal operation are sent. Firmware download
+commands are never sent. Detailed protocol notes (German) are available on request.
+
+## License
+
+GPL-2.0-only. Not affiliated with Elgato/Corsair or YUAN. "Elgato" and "4K60 Pro" are trademarks of their owners.
+
+---
+
+*Developed with Claude (Anthropic). All tests on real hardware were carried out and validated by Vijabei.*
