@@ -66,10 +66,14 @@ sudo mokutil --import /var/lib/dkms/mok.pub
 mokutil --test-key /var/lib/dkms/mok.pub   # should say "is already enrolled"
 
 # 3. Driver
-sudo cp -r mz0380 /usr/src/mz0380-0.1       # this directory
+git clone https://github.com/Vijabei/elgato-4k60pro-mk1-linux.git
+cd elgato-4k60pro-mk1-linux
+sudo mkdir -p /usr/src/mz0380-0.1
+sudo cp mz0380.c Makefile dkms.conf /usr/src/mz0380-0.1/
 sudo dkms install mz0380/0.1
 
-# 4. Audio profile for PipeWire / PulseAudio (otherwise only "Off"/"Pro Audio" is offered)
+# 4. Audio profile for PipeWire / PulseAudio, otherwise only "Off"/"Pro Audio" is offered
+#    (run in the same directory)
 sudo install -m644 mz0380-hdmi.conf /usr/share/alsa-card-profile/mixer/profile-sets/   # PipeWire
 sudo install -m644 mz0380-hdmi.conf /usr/share/pulseaudio/alsa-mixer/profile-sets/     # only if you run PulseAudio
 sudo install -m644 90-mz0380.rules /etc/udev/rules.d/
@@ -102,8 +106,9 @@ switch to the monitor's preferred resolution.
 `dkms install --force` does **not** rebuild – it reinstalls the old build. Use:
 
 ```sh
+cd elgato-4k60pro-mk1-linux && git pull
 sudo dkms remove mz0380/0.1 --all
-sudo cp -r mz0380/* /usr/src/mz0380-0.1/
+sudo cp mz0380.c Makefile dkms.conf /usr/src/mz0380-0.1/
 sudo dkms install mz0380/0.1
 sudo rmmod mz0380 && sudo modprobe mz0380
 ```
