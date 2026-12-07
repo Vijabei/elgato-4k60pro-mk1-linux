@@ -315,6 +315,8 @@ frame); permanently: `options mz0380 range_fix=2` in `/etc/modprobe.d/mz0380.con
 | `install.sh` (pacman, clang kernel): install while blacklisted, then update + load | built, installed, loaded, 600/600 frames, audio source present |
 | Kernel update 7.3.7 → 7.3.8 (pacman) | DKMS rebuilt the module automatically for 7.3.8 (clang) and for the installed LTS kernel 6.18.67 (gcc); after reboot it loaded on its own, 600/600 frames at 120.17 fps, no drops |
 | LTS kernel 6.18.67 (gcc) | loads on its own, 600/600 frames, no drops; the same 1440p120 desktop mode arrives as **limited** range here (flags `0x10`, full range under 7.3), `range_fix` switched on by itself and the image stays correct |
+| Windows PC as source (RX 6950 XT, AMD driver), 2160p60, kernel 6.18 LTS | flags `0x18`; RGB full, YCbCr 4:4:4 8 bpc, YCbCr 4:2:2 12 bpc and YCbCr 4:2:0 8 bpc: test pattern 16 / 126 / 235 without correction, ~60 fps, no drops; RGB limited: washed out with `range_fix=1`, correct with `range_fix=2` |
+| Buffers allocated at 1440p120, source switched to 2160p60; 50 audio open/close cycles during a 2160p60 stream | format kept and QBUF refused until the buffers are released, then the size follows the source; audio: no errors, no drops |
 
 ## How this driver was made
 
