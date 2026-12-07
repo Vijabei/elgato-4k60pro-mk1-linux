@@ -194,6 +194,16 @@ There is no documentation for the MK.1. The protocol was worked out by
 Only commands that the Windows driver uses in normal operation are sent. Firmware download
 commands are never sent. Detailed protocol notes (German) are available on request.
 
+## Maintenance
+
+This driver works and was tested as described above, but it is a hobby project without
+long-term maintenance: new kernel versions may break the build, and fixes may take a while.
+Reports are still very welcome. Please open an issue with your distribution, kernel version,
+mainboard and the `mz0380` lines from `dmesg`. I can test changes with my own card.
+
+Anyone who wants to take the code over or merge it into another project is welcome to,
+within the terms of the GPL.
+
 ## License
 
 GPL-2.0-only. Not affiliated with Elgato/Corsair or YUAN. "Elgato" and "4K60 Pro" are trademarks of their owners.
