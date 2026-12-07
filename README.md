@@ -77,6 +77,31 @@ The driver joins the four stripes into one frame.
 
 ## Installation
 
+### Automatic (recommended)
+
+```sh
+git clone https://github.com/Vijabei/elgato-4k60pro-mk1-linux.git
+cd elgato-4k60pro-mk1-linux
+./install.sh --dry-run     # optional: only shows what it would do
+sudo ./install.sh
+```
+
+The script:
+
+* installs DKMS and the kernel headers if they are missing (apt, pacman, dnf or zypper; it asks first),
+  plus clang/lld/llvm for kernels built with clang;
+* builds and installs the module with DKMS (removing older versions first) and installs the audio
+  profile and udev rule;
+* with Secure Boot on, checks that the DKMS signing key is enrolled and offers to enroll it;
+* checks the DMA protection (see Requirements). It **never changes your boot loader**: if your system
+  has no IOMMU translation, it tells you which boot parameters to add and does not load the driver;
+* loads the driver and shows its messages (`--no-load` skips this; nothing is loaded if `mz0380` is
+  blacklisted in `/etc/modprobe.d`).
+
+Update: `git pull`, then `sudo ./install.sh` again. Remove: `sudo ./install.sh --uninstall`.
+
+### Manual
+
 ```sh
 # 1. Tools
 sudo apt install dkms linux-headers-$(uname -r)     # Debian/Ubuntu; use your distro's equivalent
@@ -254,6 +279,7 @@ normal, the four SoCs do not start at the same moment).
 | Without IOMMU translation: `iommu=pt` only | refused to load, card left untouched |
 | `iommu=pt memmap=4K$0x60000000` (no `cma=`) | refused: frame buffers cannot be allocated, card left untouched |
 | `iommu=pt memmap=4K$0x60000000 cma=256M@0-4G`, cold boot | loads, start-up write landed in the reserved page (`0x00000001`), 600/600 frames at 120.18 fps, image correct |
+| `install.sh` (pacman, clang kernel): install while blacklisted, then update + load | built, installed, loaded, 600/600 frames, audio source present |
 
 ## How this driver was made
 
