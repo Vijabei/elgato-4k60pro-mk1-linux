@@ -39,7 +39,8 @@ The driver joins the four stripes into one frame.
 
 ## Requirements
 
-* **An active IOMMU with DMA translation (AMD-Vi or Intel VT-d). The driver refuses to load without it.**
+* **Either an active IOMMU with DMA translation (recommended), or two boot parameters (see below).**
+  The driver refuses to load if neither is in place.
   Reason: when bus mastering is enabled, the card firmware writes once to bus address
   `0x60000000`. With the IOMMU this write is blocked (you will see one harmless
   `IO_PAGE_FAULT … address=0x60000000` per function, only on the first load after power-on).
@@ -48,7 +49,26 @@ The driver joins the four stripes into one frame.
   Most current distributions enable this by default on AMD; on Intel you may need `intel_iommu=on`.
   The card does not need its own IOMMU group: it also works when it shares a group with USB, SATA
   and network controllers (tested, the write was still blocked).
-  The module parameter `allow_no_iommu=1` overrides the check – **don't**, unless you know what you are doing.
+* **Without IOMMU translation** (no IOMMU, IOMMU disabled, or `iommu=pt`) add both of these kernel parameters:
+
+  ```
+  memmap=4K$0x60000000 cma=256M@0-4G
+  ```
+
+  `memmap=` keeps the kernel away from the page the card writes to (the driver checks that it is
+  reserved and reports the write: `reserved page 0x60000000: 0x00000001 … harmless`).
+  `cma=` provides physically contiguous memory below 4 GiB for the frame buffers (the card only
+  addresses 32 bits; 4 functions × 8 buffers × 6.3 MiB ≈ 203 MiB). Without it the driver reports
+  `cannot allocate the frame buffers`.
+  Watch out when adding them:
+  * In config files the `$` usually needs escaping, because they are read by a shell (and by GRUB's own
+    script parser). In `/etc/default/limine` (CachyOS) write `\$`; for `/etc/default/grub` the commonly
+    used form is `\\\$`. Whatever you use, check the result with `cat /proc/cmdline` after booting.
+  * Boot menu editors usually use a US keyboard layout: `@` is Shift+2, `$` is Shift+4.
+  * If `0x60000000` is already reserved by the firmware on your machine, `memmap=` is not needed;
+    the driver checks this itself and tells you if the page is not reserved.
+
+  The module parameter `allow_no_iommu=1` skips the reservation check – **don't**, unless you know what you are doing.
 * Card firmware **30.85** (what Elgato's Windows driver 1.1.0.194 installs). Other versions are refused;
   the driver never flashes the card.
 * Kernel headers and DKMS. Tested on Debian 13 (kernel 6.12, gcc) and CachyOS (kernel 7.3, clang + LTO).
@@ -231,6 +251,9 @@ normal, the four SoCs do not start at the same moment).
 | Audio at 2560×1440 @ 120 | test tone 440 Hz / 1000 Hz reproduced, left/right correct, full level |
 | OBS, 1440p120 source, 3 min recording (720p30 x264 + AAC) | no gap, audio to the end, lip sync confirmed against the same video on another PC |
 | Idle | card stops streaming as soon as no program has video or audio open |
+| Without IOMMU translation: `iommu=pt` only | refused to load, card left untouched |
+| `iommu=pt memmap=4K$0x60000000` (no `cma=`) | refused: frame buffers cannot be allocated, card left untouched |
+| `iommu=pt memmap=4K$0x60000000 cma=256M@0-4G`, cold boot | loads, start-up write landed in the reserved page (`0x00000001`), 600/600 frames at 120.18 fps, image correct |
 
 ## How this driver was made
 

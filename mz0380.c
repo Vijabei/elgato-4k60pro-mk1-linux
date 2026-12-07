@@ -25,6 +25,8 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
+#include <linux/ioport.h>
+#include <linux/io.h>
 #include <linux/workqueue.h>
 #include <linux/ktime.h>
 #include <linux/timekeeping.h>
@@ -66,7 +68,18 @@
 
 static bool allow_no_iommu;
 module_param(allow_no_iommu, bool, 0444);
-MODULE_PARM_DESC(allow_no_iommu, "Load even without IOMMU DMA translation (DANGEROUS: the card writes to bus address 0x60000000)");
+MODULE_PARM_DESC(allow_no_iommu, "Load without IOMMU DMA translation even if 0x60000000 is not reserved (DANGEROUS: the card writes to bus address 0x60000000)");
+
+/*
+ * Once after power-on, each SoC writes one word to bus address 0x60000000 as soon as bus
+ * mastering is enabled. With IOMMU translation that write is blocked. Without it (no IOMMU,
+ * iommu=pt) it lands in physical memory, which is safe only if that page is reserved,
+ * e.g. with the kernel parameter memmap=4K$0x60000000.
+ */
+#define MZ_TRAP_ADDR	0x60000000ULL
+#define MZ_TRAP_SIZE	0x1000
+static bool mz_trap_checked;	/* trap page cleared once per module load (under mz_cards_lock) */
+static bool mz_trap_mapped;
 
 struct mz_signal {
 	u16 htot, vtot, hact, vact;
@@ -1250,6 +1263,51 @@ err:
 	return ret;
 }
 
+/* ------------------------------------------------------------------ IOMMU / trap page */
+static bool mz_iommu_ok(struct pci_dev *pdev)
+{
+	struct iommu_domain *d = iommu_get_domain_for_dev(&pdev->dev);
+
+	return d && (d->type & __IOMMU_DOMAIN_DMA_API);
+}
+
+/* the trap page is reserved memory, not System RAM (memmap=4K$0x60000000) */
+static bool mz_trap_reserved(void)
+{
+	return region_intersects(MZ_TRAP_ADDR, MZ_TRAP_SIZE, IORESOURCE_SYSTEM_RAM,
+				 IORES_DESC_NONE) == REGION_DISJOINT &&
+	       region_intersects(MZ_TRAP_ADDR, MZ_TRAP_SIZE, IORESOURCE_MEM,
+				 IORES_DESC_RESERVED) == REGION_INTERSECTS;
+}
+
+/* clear the first word of the trap page before the first bus master enable, to see the write */
+static void mz_trap_clear(struct pci_dev *pdev)
+{
+	u32 *p = memremap(MZ_TRAP_ADDR, MZ_TRAP_SIZE, MEMREMAP_WB);
+
+	if (!p)
+		return;
+	WRITE_ONCE(*p, 0);
+	memunmap(p);
+	mz_trap_mapped = true;
+}
+
+static void mz_trap_report(struct pci_dev *pdev)
+{
+	u32 *p, v;
+
+	if (!mz_trap_mapped)
+		return;
+	p = memremap(MZ_TRAP_ADDR, MZ_TRAP_SIZE, MEMREMAP_WB);
+	if (!p)
+		return;
+	v = READ_ONCE(*p);
+	memunmap(p);
+	dev_info(&pdev->dev, "reserved page 0x60000000: 0x%08x (%s)\n", v,
+		 v ? "the card's start-up write landed here, harmless" :
+		     "no write, the card only writes once after power-on");
+}
+
 /* Counters for bug reports: cat /sys/bus/pci/devices/<main function>/stats */
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -1310,6 +1368,7 @@ static void mz_card_init(struct work_struct *w)
 		dev_err(&c->main->pdev->dev, "initialisation failed (%d)\n", ret);
 		return;
 	}
+	mz_trap_report(c->main->pdev);
 	mz_fmt_from_signal(c, &c->sig);
 	ret = mz_v4l2_init(c);
 	if (ret) {
@@ -1353,13 +1412,6 @@ static void mz_card_teardown(struct mz_card *c)
 }
 
 /* ------------------------------------------------------------------ PCI */
-static bool mz_iommu_ok(struct pci_dev *pdev)
-{
-	struct iommu_domain *d = iommu_get_domain_for_dev(&pdev->dev);
-
-	return d && (d->type & __IOMMU_DOMAIN_DMA_API);
-}
-
 static int mz_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct pci_dev *up = pci_upstream_bridge(pdev);
@@ -1370,9 +1422,24 @@ static int mz_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	up = up ? pci_upstream_bridge(up) : NULL;
 	if (!up)
 		return -ENODEV;
-	if (!mz_iommu_ok(pdev) && !allow_no_iommu) {
-		dev_err(&pdev->dev, "no IOMMU DMA translation: the card would write to bus address 0x60000000 on start. Refusing to load (see allow_no_iommu).\n");
-		return -EPERM;
+	if (!mz_iommu_ok(pdev)) {
+		bool resv = mz_trap_reserved();
+
+		if (!resv && !allow_no_iommu) {
+			dev_err(&pdev->dev, "no IOMMU DMA translation and 0x60000000 is not reserved: the card would overwrite memory there on start. Enable the IOMMU or boot with memmap=4K$0x60000000. Refusing to load.\n");
+			return -EPERM;
+		}
+		mutex_lock(&mz_cards_lock);
+		if (!mz_trap_checked) {
+			mz_trap_checked = true;
+			if (resv) {
+				dev_info(&pdev->dev, "no IOMMU DMA translation, using the reserved page at 0x60000000\n");
+				mz_trap_clear(pdev);
+			} else {
+				dev_warn(&pdev->dev, "allow_no_iommu: memory at 0x60000000 may be overwritten by the card\n");
+			}
+		}
+		mutex_unlock(&mz_cards_lock);
 	}
 	/* never D3, never reset: the SoCs only recover from that after a full power cycle */
 	pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3 | PCI_DEV_FLAGS_NO_BUS_RESET |
@@ -1402,9 +1469,19 @@ static int mz_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (ret)
 		return ret;
 	for (i = 0; i < VBUF_N; i++) {
-		f->vbuf[i] = dmam_alloc_coherent(&pdev->dev, VBUF_SIZE, &f->vdma[i], GFP_KERNEL);
-		if (!f->vbuf[i])
+		f->vbuf[i] = dmam_alloc_coherent(&pdev->dev, VBUF_SIZE, &f->vdma[i],
+						 GFP_KERNEL | __GFP_NOWARN);
+		if (!f->vbuf[i]) {
+			/*
+			 * Without IOMMU translation every frame buffer must be physically
+			 * contiguous (6.3 MiB, above the page allocator's limit): only CMA
+			 * can provide that.
+			 */
+			dev_err(&pdev->dev, "cannot allocate the frame buffers%s\n",
+				mz_iommu_ok(pdev) ? "" :
+				" (no IOMMU DMA translation: boot with cma=256M@0-4G)");
 			return -ENOMEM;
+		}
 	}
 	f->abuf = dmam_alloc_coherent(&pdev->dev, ABUF_SIZE * ABUF_N, &f->adma, GFP_KERNEL);
 	if (!f->abuf)
