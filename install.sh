@@ -14,6 +14,9 @@
 
 set -euo pipefail
 
+# dkms, modprobe and friends live in sbin, which is not in a normal user's PATH on Debian
+PATH=$PATH:/usr/local/sbin:/usr/sbin:/sbin
+
 NAME=mz0380
 SRC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 VERSION=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' "$SRC_DIR/dkms.conf")
@@ -228,7 +231,10 @@ check_signing() {
 		warn "no DKMS signing key at $MOK_PUB – your distribution may sign modules differently. If loading fails with 'Key was rejected by service', see README (Secure Boot)."
 		return 1
 	fi
-	if mokutil --test-key "$MOK_PUB" 2>/dev/null | grep -q 'already enrolled'; then
+	# mokutil may exit with 1 even when it reports the key (e.g. without root), so only check its output
+	local res
+	res=$(mokutil --test-key "$MOK_PUB" 2>&1 || true)
+	if grep -q 'already enrolled' <<<"$res"; then
 		info "key is enrolled"
 		return 0
 	fi
