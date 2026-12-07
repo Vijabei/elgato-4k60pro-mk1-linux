@@ -670,7 +670,7 @@ static void mz_poll(struct work_struct *w)
 {
 	struct mz_card *c = container_of(to_delayed_work(w), struct mz_card, poll_work);
 	struct mz_signal s;
-	bool event = false, fmt_err = false;
+	bool event = false, fmt_err = false, accepted = false;
 	int i;
 
 	if (c->dead || c->main->gone)
@@ -694,16 +694,33 @@ static void mz_poll(struct work_struct *w)
 				dev_info(&c->main->pdev->dev, "signal: %ux%u@%u (total %ux%u, flags 0x%02x)\n",
 					 s.hact, s.vact, s.fps, s.htot, s.vtot, s.sync_flags);
 				c->sig = s;
-				if (!c->v_on)
-					mz_fmt_from_signal(c, &s);
-				else if (s.hact != c->fmt.width || s.vact != c->fmt.height)
-					fmt_err = true;	/* application must restart with the new format */
 				if (c->users > 0)
 					mz_stream_start_locked(c);
+				accepted = true;
 				event = true;
 			}
 		}
 		mutex_unlock(&c->lock);
+		/*
+		 * Follow the source size only while no buffers are allocated: buffers sized for
+		 * the old format would otherwise receive a bigger frame (fix by Nakildias,
+		 * github.com/Nakildias/mz0380). Checked on every poll, so the size also follows
+		 * once the buffers are released. vlock is the vb2 queue lock and is taken
+		 * before c->lock, as in start_streaming.
+		 */
+		if (accepted)
+			mutex_lock(&c->vlock);
+		if (accepted || mutex_trylock(&c->vlock)) {
+			mutex_lock(&c->lock);
+			if (c->sig.ok && (c->sig.hact != c->fmt.width || c->sig.vact != c->fmt.height)) {
+				if (!vb2_is_busy(&c->q))
+					mz_fmt_from_signal(c, &c->sig);
+				else if (accepted)
+					fmt_err = true;	/* application must restart with the new format */
+			}
+			mutex_unlock(&c->lock);
+			mutex_unlock(&c->vlock);
+		}
 		if (fmt_err)
 			vb2_queue_error(&c->q);
 		if (event)
@@ -738,6 +755,7 @@ static void mz_frame(struct work_struct *w)
 {
 	struct mz_card *c = container_of(w, struct mz_card, frame_work);
 	u32 w4 = c->fmt.width / 4, h = c->fmt.height, W = c->fmt.width;
+	u32 size = W * h * 3 / 2;
 	struct mz_buf *b = NULL;
 	const u8 *ly = NULL, *lc = NULL;
 	unsigned long fl;
@@ -757,7 +775,9 @@ static void mz_frame(struct work_struct *w)
 		c->drops++;
 		goto out;
 	}
-	if (!c->streaming || c->stream_sig.hact != W || c->stream_sig.vact != h) {
+	/* last line of defence: never write a frame bigger than the buffer */
+	if (!c->streaming || c->stream_sig.hact != W || c->stream_sig.vact != h ||
+	    vb2_plane_size(&b->vb.vb2_buf, 0) < size) {
 		vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 		goto out;
 	}
@@ -791,7 +811,7 @@ static void mz_frame(struct work_struct *w)
 	c->asm_ns += dt;
 	if (dt > c->asm_ns_max)
 		c->asm_ns_max = dt;
-	vb2_set_plane_payload(&b->vb.vb2_buf, 0, c->fmt.sizeimage);
+	vb2_set_plane_payload(&b->vb.vb2_buf, 0, size);
 	b->vb.vb2_buf.timestamp = ktime_get_ns();
 	b->vb.sequence = c->seq++;
 	c->sets++;
@@ -1147,20 +1167,27 @@ static const struct snd_pcm_hardware mz_pcm_hw = {
 	.periods_max = 64,
 };
 
+/*
+ * c->sub, c->a_on and the copy into the ALSA buffer are all under c->alock, and
+ * TRIGGER_STOP clears a_on under the same lock. Once STOP has returned no copy is
+ * running or can start, so hw_free/close can release the buffer safely.
+ * Fix by Nakildias (github.com/Nakildias/mz0380).
+ */
 static void mz_audio_irq(struct mz_card *c, struct mz_fn *f, u32 idx)
 {
-	struct snd_pcm_substream *s = READ_ONCE(c->sub);
+	struct snd_pcm_substream *s;
 	struct snd_pcm_runtime *rt;
-	unsigned int bytes;
 
 	WRITE_ONCE(c->a_last, jiffies);
-	if (!s || !READ_ONCE(c->a_on))
-		return;
-	rt = s->runtime;
-	bytes = frames_to_bytes(rt, rt->buffer_size);
 	spin_lock(&c->alock);
+	s = c->sub;
+	if (!s || !c->a_on) {
+		spin_unlock(&c->alock);
+		return;
+	}
+	rt = s->runtime;
 	memcpy(rt->dma_area + c->apos, f->abuf + idx * ABUF_SIZE, ABUF_SIZE);
-	c->apos = (c->apos + ABUF_SIZE) % bytes;
+	c->apos = (c->apos + ABUF_SIZE) % frames_to_bytes(rt, rt->buffer_size);
 	spin_unlock(&c->alock);
 	snd_pcm_period_elapsed(s);
 }
@@ -1170,20 +1197,26 @@ static void mz_audio_irq(struct mz_card *c, struct mz_fn *f, u32 idx)
 static enum hrtimer_restart mz_silence_tick(struct hrtimer *t)
 {
 	struct mz_card *c = container_of(t, struct mz_card, silence);
-	struct snd_pcm_substream *s = READ_ONCE(c->sub);
+	struct snd_pcm_substream *s;
 	struct snd_pcm_runtime *rt;
 	unsigned long fl;
 
-	if (!s || !READ_ONCE(c->a_on))
-		return HRTIMER_NORESTART;
-	if (time_after(jiffies, READ_ONCE(c->a_last) + msecs_to_jiffies(100))) {
-		rt = s->runtime;
-		spin_lock_irqsave(&c->alock, fl);
-		memset(rt->dma_area + c->apos, 0, ABUF_SIZE);
-		c->apos = (c->apos + ABUF_SIZE) % frames_to_bytes(rt, rt->buffer_size);
+	spin_lock_irqsave(&c->alock, fl);
+	s = c->sub;
+	if (!s || !c->a_on) {
 		spin_unlock_irqrestore(&c->alock, fl);
-		snd_pcm_period_elapsed(s);
+		return HRTIMER_NORESTART;
 	}
+	if (!time_after(jiffies, READ_ONCE(c->a_last) + msecs_to_jiffies(100))) {
+		spin_unlock_irqrestore(&c->alock, fl);
+		hrtimer_forward_now(t, ns_to_ktime(SILENCE_NS));
+		return HRTIMER_RESTART;
+	}
+	rt = s->runtime;
+	memset(rt->dma_area + c->apos, 0, ABUF_SIZE);
+	c->apos = (c->apos + ABUF_SIZE) % frames_to_bytes(rt, rt->buffer_size);
+	spin_unlock_irqrestore(&c->alock, fl);
+	snd_pcm_period_elapsed(s);
 	hrtimer_forward_now(t, ns_to_ktime(SILENCE_NS));
 	return HRTIMER_RESTART;
 }
@@ -1191,6 +1224,7 @@ static enum hrtimer_restart mz_silence_tick(struct hrtimer *t)
 static int mz_pcm_open(struct snd_pcm_substream *s)
 {
 	struct mz_card *c = snd_pcm_substream_chip(s);
+	unsigned long fl;
 	int ret;
 
 	s->runtime->hw = mz_pcm_hw;
@@ -1200,17 +1234,22 @@ static int mz_pcm_open(struct snd_pcm_substream *s)
 	ret = mz_user_get(c, false);
 	if (ret)
 		return ret;
+	spin_lock_irqsave(&c->alock, fl);
 	c->sub = s;
+	spin_unlock_irqrestore(&c->alock, fl);
 	return 0;
 }
 
 static int mz_pcm_close(struct snd_pcm_substream *s)
 {
 	struct mz_card *c = snd_pcm_substream_chip(s);
+	unsigned long fl;
 
-	WRITE_ONCE(c->a_on, false);
+	spin_lock_irqsave(&c->alock, fl);
+	c->a_on = false;
+	c->sub = NULL;
+	spin_unlock_irqrestore(&c->alock, fl);
 	hrtimer_cancel(&c->silence);
-	WRITE_ONCE(c->sub, NULL);
 	mz_user_put(c);
 	return 0;
 }
@@ -1226,15 +1265,20 @@ static int mz_pcm_prepare(struct snd_pcm_substream *s)
 static int mz_pcm_trigger(struct snd_pcm_substream *s, int cmd)
 {
 	struct mz_card *c = snd_pcm_substream_chip(s);
+	unsigned long fl;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 		WRITE_ONCE(c->a_last, jiffies);
-		WRITE_ONCE(c->a_on, true);
+		spin_lock_irqsave(&c->alock, fl);
+		c->a_on = true;
+		spin_unlock_irqrestore(&c->alock, fl);
 		hrtimer_start(&c->silence, ns_to_ktime(SILENCE_NS), HRTIMER_MODE_REL);
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
-		WRITE_ONCE(c->a_on, false);
+		spin_lock_irqsave(&c->alock, fl);
+		c->a_on = false;
+		spin_unlock_irqrestore(&c->alock, fl);
 		return 0;
 	}
 	return -EINVAL;
