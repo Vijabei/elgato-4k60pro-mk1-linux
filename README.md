@@ -2,9 +2,10 @@
 
 A V4L2 + ALSA kernel driver for the first generation of the Elgato 4K60 Pro
 (PCI ID `12ab:0371`, YUAN "MZ0380"). With it the card works in OBS, ffmpeg and
-any other V4L2/PipeWire application – picture and HDMI audio, up to 3840×2160 @ 60 Hz.
+any other V4L2/PipeWire application – picture and HDMI audio, up to 3840×2160 @ 60 Hz
+and 2560×1440 @ 120 Hz.
 
-> **Status: experimental.** Tested on one card, one machine. It works well there
+> **Status: experimental.** Tested with one card in two machines. It works well there
 > (see *Test results*), but please read *Requirements* and *Known limitations* first.
 
 The newer 4K60 Pro **MK.2** and 4K Pro (`12ab:0710`) are a different chip and are
@@ -29,7 +30,7 @@ The driver joins the four stripes into one frame.
 | | |
 |---|---|
 | Video | `/dev/videoN`, YUV 4:2:0 (I420), BT.709 limited range, size follows the HDMI source |
-| Tested modes | 2560×1440 @ 60, 3840×2160 @ 60 (with this driver); the card also reported 1080p60/120 and 2160p30 correctly in earlier protocol tests |
+| Tested modes | 2560×1440 @ 60, 2560×1440 @ 120, 3840×2160 @ 60 (with this driver); the card also reported 1080p60/120 and 2160p30 correctly in earlier protocol tests |
 | Audio | ALSA capture device "Elgato 4K60 Pro MK.1", 48 kHz, 16 bit, stereo |
 | PipeWire | source "Elgato 4K60 Pro MK.1 HDMI" (with the included profile, see below) |
 | Format change | detected, stream stopped at once, new format announced after 3 s of stable signal (`V4L2_EVENT_SOURCE_CHANGE`) |
@@ -45,10 +46,13 @@ The driver joins the four stripes into one frame.
   Without an IOMMU it would overwrite real memory of your computer.
   Check: `cat /sys/kernel/iommu_groups/*/type` should show `DMA` or `DMA-FQ` (not `identity`).
   Most current distributions enable this by default on AMD; on Intel you may need `intel_iommu=on`.
+  The card does not need its own IOMMU group: it also works when it shares a group with USB, SATA
+  and network controllers (tested, the write was still blocked).
   The module parameter `allow_no_iommu=1` overrides the check – **don't**, unless you know what you are doing.
 * Card firmware **30.85** (what Elgato's Windows driver 1.1.0.194 installs). Other versions are refused;
   the driver never flashes the card.
-* Kernel headers and DKMS. Tested on Debian 13 (kernel 6.12, gcc); also builds on 7.3 (CachyOS, clang).
+* Kernel headers and DKMS. Tested on Debian 13 (kernel 6.12, gcc) and CachyOS (kernel 7.3, clang + LTO).
+  For kernels built with clang, `LLVM=1` is added automatically (by the Makefile and by recent DKMS).
 * Secure Boot: modules must be signed. DKMS can do this with a MOK key (see below).
 
 ## Installation
@@ -138,8 +142,12 @@ sudo udevadm control --reload
 * **After the source changes its resolution** OBS keeps waiting for the old size and shows black.
   Select another device in the source properties and back again (or re-add the source).
   Hiding/showing the source (eye icon) is not enough.
+* Closing the OBS window may only minimise it to the system tray. OBS then keeps the card open
+  and streaming; quit it from the tray icon (or File → Exit) to release the card.
 
 ### ffmpeg / command line
+
+Replace `/dev/video2` with your device (`dmesg | grep mz0380` shows it as "ready: videoN").
 
 ```sh
 ffmpeg -f v4l2 -i /dev/video2 -frames:v 120 -c:v rawvideo test.nut      # 2 s of video
@@ -149,6 +157,38 @@ ffplay -f v4l2 -i /dev/video2 -vf setparams=colorspace=bt709:range=tv    # live 
 
 The video device can only be streamed by one program at a time; the audio device can be
 open while video is streaming (and vice versa).
+
+With PipeWire tools, give the source by name, not by its numeric ID:
+
+```sh
+pw-record --target alsa_input.pci-0000_08_00.0.hdmi-stereo-input test.wav   # bus address from lspci
+```
+
+**Default input:** if no other microphone is available (no headset plugged in), PipeWire picks
+the card as the default input. Any program that then opens the default input – a video call,
+for example – starts the card. Any real microphone (analog, USB or Bluetooth) has a higher
+priority and wins as soon as it is connected. To be sure, select your microphone as the default
+input in the sound settings; PipeWire remembers that choice.
+
+### Diagnostics
+
+The main function has a read-only counter file. Please include it in bug reports:
+
+```
+$ cat /sys/bus/pci/devices/0000:08:00.0/stats
+signal 2560x1440@120 flags 0x14
+delivered 2400
+drop_no_buffer 0
+drop_busy 0
+stripe3 0000:08:00.0 frames 2542 overruns 113
+...
+```
+
+`delivered` counts frames handed to the application, `drop_no_buffer` frames lost because the
+application did not return its buffers in time, `drop_busy` frames lost because the previous frame
+was still being assembled. `frames`/`overruns` per stripe: frames received from each SoC, and how
+often a stripe was replaced before the other three arrived (a few hundred right after start are
+normal, the four SoCs do not start at the same moment).
 
 ## Known limitations
 
@@ -166,7 +206,9 @@ open while video is streaming (and vice versa).
 * Audio: only the HDMI stereo stream (48 kHz). Other sample rates were not tested.
 * Timestamps are taken when the frame is complete in the driver (all four stripes), not from the card.
 
-## Test results (2026-12-06, Debian 13, kernel 6.12.118, Ryzen 7 5700X, X570, card in chipset slot)
+## Test results
+
+### Machine 1 (2026-12-06): Debian 13, kernel 6.12.118 (gcc), GNOME, Ryzen 7 5700X, X570, card in chipset slot, own IOMMU groups, Secure Boot with MOK
 
 | Test | Result |
 |---|---|
@@ -179,6 +221,16 @@ open while video is streaming (and vice versa).
 | Format change 1440p ↔ 2160p while streaming | detected, stream restarted (application must reopen) |
 | `rmmod` + `modprobe` | works without power cycle |
 | CPU load during 4K60 capture + OBS | load average 1.5–3.2 on 16 threads |
+
+### Machine 2 (2026-12-07): CachyOS, kernel 7.3.7 (clang + LTO), KDE Plasma 6.8 (Wayland), Ryzen 5 5600G, B550, RX 6700 XT, card in chipset slot sharing its IOMMU group with USB, SATA and LAN, Secure Boot off
+
+| Test | Result |
+|---|---|
+| Load, firmware check, one blocked write to `0x60000000` per function | OK, also with the shared IOMMU group |
+| 2560×1440 @ 120 (`v4l2-ctl`, 2400 frames) | 2400/2400 frames, 120.17 fps, no drops (driver ≥ d41ce7b; before: 117 fps) |
+| Audio at 2560×1440 @ 120 | test tone 440 Hz / 1000 Hz reproduced, left/right correct, full level |
+| OBS, 1440p120 source, 3 min recording (720p30 x264 + AAC) | no gap, audio to the end, lip sync confirmed against the same video on another PC |
+| Idle | card stops streaming as soon as no program has video or audio open |
 
 ## How this driver was made
 
