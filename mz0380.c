@@ -145,9 +145,22 @@ static LIST_HEAD(mz_cards);
 static DEFINE_MUTEX(mz_cards_lock);
 
 /* ------------------------------------------------------------------ Registers */
-static inline u32 r0(struct mz_fn *f, u32 o) { return f->gone ? 0xffffffff : ioread32(f->bar0 + o); }
-static inline void w0(struct mz_fn *f, u32 o, u32 v) { if (!f->gone) iowrite32(v, f->bar0 + o); }
-static inline void w5(struct mz_fn *f, u32 o, u32 v) { if (!f->gone) iowrite32(v, f->bar5 + o); }
+static inline u32 r0(struct mz_fn *f, u32 o)
+{
+	return f->gone ? 0xffffffff : ioread32(f->bar0 + o);
+}
+
+static inline void w0(struct mz_fn *f, u32 o, u32 v)
+{
+	if (!f->gone)
+		iowrite32(v, f->bar0 + o);
+}
+
+static inline void w5(struct mz_fn *f, u32 o, u32 v)
+{
+	if (!f->gone)
+		iowrite32(v, f->bar5 + o);
+}
 
 /* ------------------------------------------------------------------ Commands */
 static bool mz_cmd_allowed(u32 c)
@@ -1025,8 +1038,10 @@ static const struct v4l2_ioctl_ops mz_ioctl_ops = {
 	.vidioc_expbuf = vb2_ioctl_expbuf,
 	.vidioc_streamon = vb2_ioctl_streamon,
 	.vidioc_streamoff = vb2_ioctl_streamoff,
-	/* no vidioc_log_status: the V4L2 core would print START/END STATUS to the kernel log on
-	 * every call, and OBS calls it on every select timeout (every ~80 ms) */
+	/*
+	 * no vidioc_log_status: the V4L2 core would print START/END STATUS to the kernel log on
+	 * every call, and OBS calls it on every select timeout (every ~80 ms)
+	 */
 	.vidioc_subscribe_event = mz_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
