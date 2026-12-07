@@ -91,6 +91,7 @@ struct mz_fn {
 	int vidx;			/* last filled frame buffer */
 	bool fresh;
 	u64 frames;
+	u64 overruns;			/* stripe replaced before its set was complete */
 };
 
 struct mz_buf {
@@ -108,7 +109,8 @@ struct mz_card {
 	struct work_struct init_work;
 	struct delayed_work poll_work;
 	struct work_struct frame_work;
-	struct workqueue_struct *wq;
+	struct workqueue_struct *wq;	/* init and signal polling (sleeps) */
+	struct workqueue_struct *fwq;	/* frame assembly only, never blocked by polling */
 	struct mutex lock;		/* stream state, signal */
 	spinlock_t slock;		/* buffer list, stripe indices */
 	struct mz_signal sig, stream_sig, cand;
@@ -134,7 +136,9 @@ struct mz_card {
 	spinlock_t alock;		/* apos, shared by audio IRQ and silence timer */
 	unsigned long a_last;		/* jiffies of the last audio IRQ */
 	struct hrtimer silence;		/* no stream/signal: deliver silence every 42.67 ms */
-	u64 drops;
+	u64 drops;			/* complete set, but no buffer queued by the application */
+	u64 drops_busy;			/* complete set, but the previous one was still being copied */
+	u64 sets;			/* frames delivered to the application */
 };
 
 static LIST_HEAD(mz_cards);
@@ -259,6 +263,8 @@ static irqreturn_t mz_irq(int irq, void *dev)
 
 			spin_lock_irqsave(&c->slock, fl);
 			f->vidx = idx;
+			if (f->fresh)
+				f->overruns++;
 			f->fresh = true;
 			f->frames++;
 			for (i = 0; i < NFN; i++)
@@ -269,8 +275,10 @@ static irqreturn_t mz_irq(int irq, void *dev)
 					c->fn[i]->fresh = false;
 				}
 				c->frame_pending = true;
-				queue_work(c->wq, &c->frame_work);
+				queue_work(c->fwq, &c->frame_work);
 			} else if (all) {
+				if (c->v_on)
+					c->drops_busy++;
 				for (i = 0; i < NFN; i++)
 					c->fn[i]->fresh = false;
 			}
@@ -699,6 +707,7 @@ static void mz_frame(struct work_struct *w)
 	vb2_set_plane_payload(&b->vb.vb2_buf, 0, c->fmt.sizeimage);
 	b->vb.vb2_buf.timestamp = ktime_get_ns();
 	b->vb.sequence = c->seq++;
+	c->sets++;
 	b->vb.field = V4L2_FIELD_NONE;
 	vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_DONE);
 out:
@@ -1226,6 +1235,30 @@ err:
 	return ret;
 }
 
+/* Counters for bug reports: cat /sys/bus/pci/devices/<main function>/stats */
+static ssize_t stats_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct mz_fn *f = dev_get_drvdata(dev);
+	struct mz_card *c = f ? f->card : NULL;
+	unsigned long fl;
+	int i, n = 0;
+
+	if (!c)
+		return -ENODEV;
+	spin_lock_irqsave(&c->slock, fl);
+	n += sysfs_emit_at(buf, n, "signal %ux%u@%u flags 0x%02x\n", c->sig.hact, c->sig.vact,
+			   c->sig.fps, c->sig.sync_flags);
+	n += sysfs_emit_at(buf, n, "delivered %llu\ndrop_no_buffer %llu\ndrop_busy %llu\n",
+			   c->sets, c->drops, c->drops_busy);
+	for (i = 0; i < NFN; i++)
+		if (c->fn[i])
+			n += sysfs_emit_at(buf, n, "stripe%d %s frames %llu overruns %llu\n", c->fn[i]->pos,
+					   pci_name(c->fn[i]->pdev), c->fn[i]->frames, c->fn[i]->overruns);
+	spin_unlock_irqrestore(&c->slock, fl);
+	return n;
+}
+static DEVICE_ATTR_RO(stats);
+
 static void mz_card_init(struct work_struct *w)
 {
 	struct mz_card *c = container_of(w, struct mz_card, init_work);
@@ -1272,6 +1305,8 @@ static void mz_card_init(struct work_struct *w)
 	if (ret)
 		dev_warn(&c->main->pdev->dev, "ALSA: %d (video only)\n", ret);
 	c->ready = true;
+	if (device_create_file(&c->main->pdev->dev, &dev_attr_stats))
+		dev_warn(&c->main->pdev->dev, "no stats file\n");
 	dev_info(&c->main->pdev->dev, "ready: %s, audio %s\n", video_device_node_name(&c->vdev),
 		 c->snd ? "yes" : "no");
 	queue_delayed_work(c->wq, &c->poll_work, msecs_to_jiffies(150));
@@ -1284,6 +1319,8 @@ static void mz_card_teardown(struct mz_card *c)
 	mutex_unlock(&c->lock);
 	cancel_work_sync(&c->init_work);
 	cancel_delayed_work_sync(&c->poll_work);
+	if (c->main)
+		device_remove_file(&c->main->pdev->dev, &dev_attr_stats);
 	if (c->snd) {
 		snd_card_disconnect(c->snd);
 		snd_card_free_when_closed(c->snd);
@@ -1394,7 +1431,12 @@ static int mz_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		INIT_DELAYED_WORK(&c->poll_work, mz_poll);
 		INIT_WORK(&c->frame_work, mz_frame);
 		c->wq = alloc_ordered_workqueue("mz0380", WQ_HIGHPRI);
-		if (!c->wq) {
+		c->fwq = alloc_ordered_workqueue("mz0380-frame", WQ_HIGHPRI);
+		if (!c->wq || !c->fwq) {
+			if (c->wq)
+				destroy_workqueue(c->wq);
+			if (c->fwq)
+				destroy_workqueue(c->fwq);
 			kfree(c);
 			mutex_unlock(&mz_cards_lock);
 			return -ENOMEM;
@@ -1434,6 +1476,7 @@ static void mz_remove(struct pci_dev *pdev)
 	if (c->nfn == 0) {
 		list_del(&c->node);
 		destroy_workqueue(c->wq);
+		destroy_workqueue(c->fwq);
 		kfree(c);
 	}
 	mutex_unlock(&mz_cards_lock);
