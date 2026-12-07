@@ -71,18 +71,26 @@ module_param(allow_no_iommu, bool, 0444);
 MODULE_PARM_DESC(allow_no_iommu, "Load without IOMMU DMA translation even if 0x60000000 is not reserved (DANGEROUS: the card writes to bus address 0x60000000)");
 
 /*
- * RGB quantization range. Bit 0x04 of the signal flags is set when the source sends full-range
- * RGB (IT formats such as 1440p, HDMI-VIC 4K30). Without it (CEA formats: 1080p, 4K50/60) the
- * source sends limited-range RGB (16-235), but the card still converts as if it were full range:
- * black comes out as Y 29 instead of 16, white as Y 218 instead of 235. range_fix expands the
- * values again while the stripes are copied: Y' = (Y + 0.5 - 16) * 255/219 (the card truncates, hence
- * the half step), C' = 128 + (C - 128) * 255/219 (no offset, so that grey stays at 128).
+ * RGB quantization range. The card converts RGB input as if it were always full range. Limited-range
+ * RGB (16-235) therefore comes out washed out: black Y 29 instead of 16, white Y 218 instead of 235.
+ * range_fix expands the values again while the stripes are copied: Y' = (Y + 0.5 - 16) * 255/219
+ * (the card truncates, hence the half step), C' = 128 + (C - 128) * 255/219 (grey stays at 128).
+ *
+ * Bits 0x04/0x08 of the signal flags do not say which range arrives; measured with a
+ * black/grey/white pattern:
+ *   0x14 Linux amdgpu, PC formats (1440p, HDMI-VIC 4K30), full RGB    -> correct
+ *   0x10 Linux amdgpu, CEA formats (1080p, 4K50/60), limited RGB     -> washed out
+ *   0x18 Windows AMD driver, YCbCr 4:4:4 or full RGB                  -> correct
+ *   0x18 Windows AMD driver, limited RGB                               -> washed out
+ * Mode 1 (auto) corrects only when both bits are clear, the one case known to be always limited.
+ * Mode 2 corrects every frame (for sources set to limited RGB that report 0x08 or 0x04).
  */
-static bool range_fix = true;
-module_param(range_fix, bool, 0644);
-MODULE_PARM_DESC(range_fix, "Correct the washed-out image of limited-range RGB sources (default: on)");
+static int range_fix = 1;
+module_param(range_fix, int, 0644);
+MODULE_PARM_DESC(range_fix,
+		 "Expand limited-range RGB (washed-out image): 0 = off, 1 = auto (default), 2 = always");
 
-#define SIG_FULL_RANGE	0x04	/* signal flags: source sends full-range RGB */
+#define SIG_RANGE_MASK	0x0c	/* signal flags: both clear = source sends limited RGB */
 
 static u8 mz_lut_y[256], mz_lut_c[256];
 
@@ -761,6 +769,7 @@ static void mz_frame(struct work_struct *w)
 	unsigned long fl;
 	int idx[NFN], k, y;
 	u64 t0, dt;
+	int mode;
 	u8 *dst;
 
 	spin_lock_irqsave(&c->slock, fl);
@@ -782,7 +791,8 @@ static void mz_frame(struct work_struct *w)
 		goto out;
 	}
 	t0 = ktime_get_ns();
-	c->range_fixed = READ_ONCE(range_fix) && !(c->stream_sig.sync_flags & SIG_FULL_RANGE);
+	mode = READ_ONCE(range_fix);
+	c->range_fixed = mode >= 2 || (mode == 1 && !(c->stream_sig.sync_flags & SIG_RANGE_MASK));
 	if (c->range_fixed) {
 		ly = mz_lut_y;
 		lc = mz_lut_c;

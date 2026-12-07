@@ -240,14 +240,32 @@ frame was range-corrected (see below) and how long assembling a frame takes.
 
 ### Limited-range sources (washed-out image)
 
-For TV formats (1080p, 2160p50/60 – formats with a CEA video code) graphics cards send limited-range
-RGB (16–235), for PC formats (e.g. 1440p) full-range RGB. The card reports which one it receives
-(bit `0x04` in `flags`: set = full range), but converts both as if they were full range; limited
-sources would come out with grey black and dim white. The driver corrects this while assembling the
-frame, so the output is always BT.709 limited range (black 16, white 235). This costs CPU time only
-for limited-range sources: about 4.7 ms per 3840×2160 frame on a Ryzen 5 5600G (plain copy: 1.4 ms).
-To switch it off: `echo 0 | sudo tee /sys/module/mz0380/parameters/range_fix`
-(or `options mz0380 range_fix=0` in `/etc/modprobe.d/`).
+The card converts RGB input as if it were always full range. A source that sends limited-range RGB
+(16–235) would come out with grey black and dim white. The driver can expand the values again while
+assembling the frame, so the output is always BT.709 limited range (black 16, white 235). This costs
+CPU time only while it is active: about 4.7 ms per 3840×2160 frame on a Ryzen 5 5600G (plain copy:
+1.4 ms). `range_fix` in `stats` shows whether it is active.
+
+The signal flags do not reliably say which range arrives. Measured with a black/grey/white pattern:
+
+| Source | `flags` | Received | Correction |
+|---|---|---|---|
+| Linux (amdgpu), PC formats such as 1440p, HDMI-VIC 4K30 | `0x14` | full RGB | not needed |
+| Linux (amdgpu), TV formats 1080p, 2160p50/60 | `0x10` | limited RGB | needed |
+| Windows (AMD driver), YCbCr 4:4:4 or RGB full | `0x18` | correct | not needed |
+| Windows (AMD driver), RGB limited | `0x18` | limited RGB | needed |
+
+The module parameter `range_fix` selects the behaviour:
+
+- `1` (default, auto): correct only when bits `0x04` and `0x08` are both clear – the case that is
+  always limited range.
+- `2` (always): correct every frame. Use this if the source is set to limited-range RGB and the
+  image still looks washed out (e.g. Windows with "RGB 4:4:4 limited"). Better: set the source to
+  full RGB or YCbCr 4:4:4.
+- `0` (off).
+
+At runtime: `echo 2 | sudo tee /sys/module/mz0380/parameters/range_fix` (takes effect with the next
+frame); permanently: `options mz0380 range_fix=2` in `/etc/modprobe.d/mz0380.conf`.
 
 ## Known limitations
 
