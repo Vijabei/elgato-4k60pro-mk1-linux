@@ -71,6 +71,34 @@ module_param(allow_no_iommu, bool, 0444);
 MODULE_PARM_DESC(allow_no_iommu, "Load without IOMMU DMA translation even if 0x60000000 is not reserved (DANGEROUS: the card writes to bus address 0x60000000)");
 
 /*
+ * RGB quantization range. Bit 0x04 of the signal flags is set when the source sends full-range
+ * RGB (IT formats such as 1440p, HDMI-VIC 4K30). Without it (CEA formats: 1080p, 4K50/60) the
+ * source sends limited-range RGB (16-235), but the card still converts as if it were full range:
+ * black comes out as Y 29 instead of 16, white as Y 218 instead of 235. range_fix expands the
+ * values again while the stripes are copied: Y' = (Y + 0.5 - 16) * 255/219 (the card truncates, hence
+ * the half step), C' = 128 + (C - 128) * 255/219 (no offset, so that grey stays at 128).
+ */
+static bool range_fix = true;
+module_param(range_fix, bool, 0644);
+MODULE_PARM_DESC(range_fix, "Correct the washed-out image of limited-range RGB sources (default: on)");
+
+#define SIG_FULL_RANGE	0x04	/* signal flags: source sends full-range RGB */
+
+static u8 mz_lut_y[256], mz_lut_c[256];
+
+static void mz_init_luts(void)
+{
+	int v, y, c;
+
+	for (v = 0; v < 256; v++) {
+		y = DIV_ROUND_CLOSEST((2 * v + 1 - 32) * 255, 2 * 219);
+		c = 128 + DIV_ROUND_CLOSEST((v - 128) * 255, 219);
+		mz_lut_y[v] = clamp(y, 0, 255);
+		mz_lut_c[v] = clamp(c, 0, 255);
+	}
+}
+
+/*
  * Once after power-on, each SoC writes one word to bus address 0x60000000 as soon as bus
  * mastering is enabled. With IOMMU translation that write is blocked. Without it (no IOMMU,
  * iommu=pt) it lands in physical memory, which is safe only if that page is reserved,
@@ -152,6 +180,8 @@ struct mz_card {
 	u64 drops;			/* complete set, but no buffer queued by the application */
 	u64 drops_busy;			/* complete set, but the previous one was still being copied */
 	u64 sets;			/* frames delivered to the application */
+	u64 asm_ns, asm_ns_max;		/* time spent assembling frames (sum, maximum) */
+	bool range_fixed;		/* last frame was range-corrected */
 };
 
 static LIST_HEAD(mz_cards);
@@ -686,13 +716,33 @@ static void mz_poll(struct work_struct *w)
 }
 
 /* ------------------------------------------------------------------ Frame assembly */
+static void mz_copy(u8 *d, const u8 *s, u32 n, const u8 *lut)
+{
+	u32 i;
+
+	if (!lut) {
+		memcpy(d, s, n);
+		return;
+	}
+	for (i = 0; i + 4 <= n; i += 4) {
+		d[i] = lut[s[i]];
+		d[i + 1] = lut[s[i + 1]];
+		d[i + 2] = lut[s[i + 2]];
+		d[i + 3] = lut[s[i + 3]];
+	}
+	for (; i < n; i++)
+		d[i] = lut[s[i]];
+}
+
 static void mz_frame(struct work_struct *w)
 {
 	struct mz_card *c = container_of(w, struct mz_card, frame_work);
 	u32 w4 = c->fmt.width / 4, h = c->fmt.height, W = c->fmt.width;
 	struct mz_buf *b = NULL;
+	const u8 *ly = NULL, *lc = NULL;
 	unsigned long fl;
 	int idx[NFN], k, y;
+	u64 t0, dt;
 	u8 *dst;
 
 	spin_lock_irqsave(&c->slock, fl);
@@ -711,6 +761,12 @@ static void mz_frame(struct work_struct *w)
 		vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 		goto out;
 	}
+	t0 = ktime_get_ns();
+	c->range_fixed = READ_ONCE(range_fix) && !(c->stream_sig.sync_flags & SIG_FULL_RANGE);
+	if (c->range_fixed) {
+		ly = mz_lut_y;
+		lc = mz_lut_c;
+	}
 	dst = vb2_plane_vaddr(&b->vb.vb2_buf, 0);
 	for (k = 0; k < NFN; k++) {
 		struct mz_fn *f = NULL;
@@ -722,14 +778,19 @@ static void mz_frame(struct work_struct *w)
 				f = c->fn[i];
 		src = f->vbuf[idx[k]];
 		for (y = 0; y < h; y++)
-			memcpy(dst + y * W + k * w4, src + y * w4, w4);
+			mz_copy(dst + y * W + k * w4, src + y * w4, w4, ly);
 		src += w4 * h;
 		for (y = 0; y < h / 2; y++)
-			memcpy(dst + W * h + y * (W / 2) + k * (w4 / 2), src + y * (w4 / 2), w4 / 2);
+			mz_copy(dst + W * h + y * (W / 2) + k * (w4 / 2), src + y * (w4 / 2), w4 / 2, lc);
 		src += w4 * h / 4;
 		for (y = 0; y < h / 2; y++)
-			memcpy(dst + W * h * 5 / 4 + y * (W / 2) + k * (w4 / 2), src + y * (w4 / 2), w4 / 2);
+			mz_copy(dst + W * h * 5 / 4 + y * (W / 2) + k * (w4 / 2), src + y * (w4 / 2), w4 / 2,
+				lc);
 	}
+	dt = ktime_get_ns() - t0;
+	c->asm_ns += dt;
+	if (dt > c->asm_ns_max)
+		c->asm_ns_max = dt;
 	vb2_set_plane_payload(&b->vb.vb2_buf, 0, c->fmt.sizeimage);
 	b->vb.vb2_buf.timestamp = ktime_get_ns();
 	b->vb.sequence = c->seq++;
@@ -1323,6 +1384,9 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 			   c->sig.fps, c->sig.sync_flags);
 	n += sysfs_emit_at(buf, n, "delivered %llu\ndrop_no_buffer %llu\ndrop_busy %llu\n",
 			   c->sets, c->drops, c->drops_busy);
+	n += sysfs_emit_at(buf, n, "range_fix %s\nassembly_us avg %llu max %llu\n",
+			   c->range_fixed ? "active" : "inactive",
+			   c->sets ? div_u64(c->asm_ns, c->sets * 1000) : 0, div_u64(c->asm_ns_max, 1000));
 	for (i = 0; i < NFN; i++)
 		if (c->fn[i])
 			n += sysfs_emit_at(buf, n, "stripe%d %s frames %llu overruns %llu\n", c->fn[i]->pos,
@@ -1597,7 +1661,19 @@ static struct pci_driver mz_driver = {
 	.remove = mz_remove,
 	.driver.pm = pm_sleep_ptr(&mz_pm),
 };
-module_pci_driver(mz_driver);
+static int __init mz_init(void)
+{
+	mz_init_luts();
+	return pci_register_driver(&mz_driver);
+}
+
+static void __exit mz_exit(void)
+{
+	pci_unregister_driver(&mz_driver);
+}
+
+module_init(mz_init);
+module_exit(mz_exit);
 
 MODULE_DESCRIPTION("Elgato Game Capture 4K60 Pro MK.1 (YUAN MZ0380)");
 MODULE_LICENSE("GPL");

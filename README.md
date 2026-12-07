@@ -225,6 +225,8 @@ signal 2560x1440@120 flags 0x14
 delivered 2400
 drop_no_buffer 0
 drop_busy 0
+range_fix inactive
+assembly_us avg 880 max 2033
 stripe3 0000:08:00.0 frames 2542 overruns 113
 ...
 ```
@@ -233,7 +235,19 @@ stripe3 0000:08:00.0 frames 2542 overruns 113
 application did not return its buffers in time, `drop_busy` frames lost because the previous frame
 was still being assembled. `frames`/`overruns` per stripe: frames received from each SoC, and how
 often a stripe was replaced before the other three arrived (a few hundred right after start are
-normal, the four SoCs do not start at the same moment).
+normal, the four SoCs do not start at the same moment). `range_fix`/`assembly_us`: whether the last
+frame was range-corrected (see below) and how long assembling a frame takes.
+
+### Limited-range sources (washed-out image)
+
+For TV formats (1080p, 2160p50/60 – formats with a CEA video code) graphics cards send limited-range
+RGB (16–235), for PC formats (e.g. 1440p) full-range RGB. The card reports which one it receives
+(bit `0x04` in `flags`: set = full range), but converts both as if they were full range; limited
+sources would come out with grey black and dim white. The driver corrects this while assembling the
+frame, so the output is always BT.709 limited range (black 16, white 235). This costs CPU time only
+for limited-range sources: about 4.7 ms per 3840×2160 frame on a Ryzen 5 5600G (plain copy: 1.4 ms).
+To switch it off: `echo 0 | sudo tee /sys/module/mz0380/parameters/range_fix`
+(or `options mz0380 range_fix=0` in `/etc/modprobe.d/`).
 
 ## Known limitations
 
@@ -276,6 +290,7 @@ normal, the four SoCs do not start at the same moment).
 | Audio at 2560×1440 @ 120 | test tone 440 Hz / 1000 Hz reproduced, left/right correct, full level |
 | OBS, 1440p120 source, 3 min recording (720p30 x264 + AAC) | no gap, audio to the end, lip sync confirmed against the same video on another PC |
 | Idle | card stops streaming as soon as no program has video or audio open |
+| Black/grey/white test pattern, 1080p60 / 2160p60 (limited range) and 1440p120 / 2160p30 (full range) | black 16, grey 126, white 235 in all four modes with `range_fix` (without: 29 / 124 / 217 for limited range); 2160p60 at 60.00 fps, frame assembly 4.7 ms, no drops |
 | Without IOMMU translation: `iommu=pt` only | refused to load, card left untouched |
 | `iommu=pt memmap=4K$0x60000000` (no `cma=`) | refused: frame buffers cannot be allocated, card left untouched |
 | `iommu=pt memmap=4K$0x60000000 cma=256M@0-4G`, cold boot | loads, start-up write landed in the reserved page (`0x00000001`), 600/600 frames at 120.18 fps, image correct |
