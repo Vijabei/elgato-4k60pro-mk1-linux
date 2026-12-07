@@ -295,6 +295,8 @@ To switch it off: `echo 0 | sudo tee /sys/module/mz0380/parameters/range_fix`
 | `iommu=pt memmap=4K$0x60000000` (no `cma=`) | refused: frame buffers cannot be allocated, card left untouched |
 | `iommu=pt memmap=4K$0x60000000 cma=256M@0-4G`, cold boot | loads, start-up write landed in the reserved page (`0x00000001`), 600/600 frames at 120.18 fps, image correct |
 | `install.sh` (pacman, clang kernel): install while blacklisted, then update + load | built, installed, loaded, 600/600 frames, audio source present |
+| Kernel update 7.3.7 → 7.3.8 (pacman) | DKMS rebuilt the module automatically for 7.3.8 (clang) and for the installed LTS kernel 6.18.67 (gcc); after reboot it loaded on its own, 600/600 frames at 120.17 fps, no drops |
+| LTS kernel 6.18.67 (gcc) | loads on its own, 600/600 frames, no drops; the same 1440p120 desktop mode arrives as **limited** range here (flags `0x10`, full range under 7.3), `range_fix` switched on by itself and the image stays correct |
 
 ## How this driver was made
 
