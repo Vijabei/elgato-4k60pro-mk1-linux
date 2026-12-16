@@ -1082,9 +1082,17 @@ static int mz_g_dv_timings(struct file *file, void *fh, struct v4l2_dv_timings *
 static int mz_s_dv_timings(struct file *file, void *fh, struct v4l2_dv_timings *t)
 {
 	struct mz_card *c = video_drvdata(file);
+	struct v4l2_dv_timings cur;
 
-	if (vb2_is_busy(&c->q))
+	if (vb2_is_busy(&c->q)) {
+		/* setting the current timings again must succeed even while busy */
+		if (c->sig.ok) {
+			mz_sig_timings(&c->sig, &cur);
+			if (v4l2_match_dv_timings(t, &cur, 0, false))
+				return 0;
+		}
 		return -EBUSY;
+	}
 	if (!c->sig.ok || t->bt.width != c->sig.hact || t->bt.height != c->sig.vact)
 		return -EINVAL;		/* the card follows the source */
 	mutex_lock(&c->lock);
