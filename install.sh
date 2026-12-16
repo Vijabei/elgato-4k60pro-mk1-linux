@@ -299,6 +299,18 @@ do_install() {
 	if ! run dkms install "$NAME/$VERSION" -k "$KVER"; then
 		die "DKMS build failed – see the make.log path printed above."
 	fi
+	# Old versions were removed for every kernel, so build for the other installed kernels too
+	# (those with headers; the CachyOS EAC kernel cannot load self-built modules anyway).
+	local k kv
+	for k in /lib/modules/*; do
+		kv=$(basename "$k")
+		[ "$kv" = "$KVER" ] && continue
+		[ -e "$k/build/Makefile" ] || continue
+		is_eac_kernel "$kv" && continue
+		info "also building for kernel $kv"
+		run dkms install "$NAME/$VERSION" -k "$kv" ||
+			warn "build for kernel $kv failed – the driver will be missing when that kernel is booted"
+	done
 
 	step "Installing the audio profile and udev rule"
 	local installed=0
