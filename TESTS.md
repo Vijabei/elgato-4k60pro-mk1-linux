@@ -50,3 +50,12 @@ Where a result depends on a fix, the commit is named (e.g. "driver ≥ d41ce7b")
 | Same, 12 bit ("Standard") | identical levels to 8 bit, correct; 10 bit not offered by the Xbox |
 | UHD Blu-ray (HDCP) | Xbox shows an HDCP warning and returns to the menu; no signal change, driver unaffected, capture continued |
 | Resolution change while capturing | driver detects and switches within ~6 s; OBS stays black until the source is reopened (OBS ignores `V4L2_EVENT_SOURCE_CHANGE`) |
+
+## Audio sample rate, HDCP flag and live listening (2026-12-16), machine 2 (B550, kernel 7.3.9)
+
+| Test | Result |
+|---|---|
+| Windows PC, HDCP switched off in the AMD driver | flags `0x10` instead of `0x18` → bit `0x08` = HDCP active. With YCbCr 4:4:4 the automatic range correction then fires wrongly (black 1, white 254); documented, `range_fix=0` |
+| Windows PC, sound format 44.1 kHz | the AMD driver sends 48 kHz over HDMI anyway; test tone 440.00 / 1000.01 Hz, no gaps |
+| Linux (amdgpu) playing a 44.1 kHz test tone directly to the HDMI port (`aplay -D hw:0,3`, port runs at 44100 Hz) | the card still delivers 48 kHz (one IRQ per 2048 frames, 47 996 Hz measured) with the correct pitch (440.01 / 1000.02 Hz, amplitude as sent, no gaps) → **the card converts to 48 kHz itself** |
+| Live listening via PipeWire (`pw-loopback` to a monitor's HDMI output) | with the default quantum 1024 the output underruns constantly (12 000+ errors, audible stutter); with the WirePlumber rule (`node.latency = 2048/48000`) 0 errors, clean sound. The recording itself is clean either way |

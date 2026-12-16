@@ -24,6 +24,8 @@ KVER=$(uname -r)
 ACP_DIR=/usr/share/alsa-card-profile/mixer/profile-sets
 PA_DIR=/usr/share/pulseaudio/alsa-mixer/profile-sets
 RULE=/etc/udev/rules.d/90-mz0380.rules
+WP_DIR=/etc/wireplumber/wireplumber.conf.d
+WP_CONF=$WP_DIR/51-mz0380.conf
 MOK_PUB=/var/lib/dkms/mok.pub
 
 MODE=install
@@ -312,7 +314,7 @@ do_install() {
 			warn "build for kernel $kv failed – the driver will be missing when that kernel is booted"
 	done
 
-	step "Installing the audio profile and udev rule"
+	step "Installing the audio profile, udev rule and WirePlumber rule"
 	local installed=0
 	if [ -d "$ACP_DIR" ]; then
 		run install -m644 "$SRC_DIR/mz0380-hdmi.conf" "$ACP_DIR/"
@@ -325,6 +327,7 @@ do_install() {
 	[ "$installed" = 1 ] || info "neither PipeWire (alsa-card-profile) nor PulseAudio profile directory found – skipped"
 	run install -m644 "$SRC_DIR/90-mz0380.rules" "$RULE"
 	run udevadm control --reload
+	install_wireplumber_rule
 
 	local signing_ok=0
 	check_signing && signing_ok=1 || true
@@ -363,12 +366,31 @@ do_install() {
 	info "Updates: git pull, then run this script again. Remove: sudo $0 --uninstall"
 }
 
+# WirePlumber 0.5+ reads *.conf from $WP_DIR; 0.4 used Lua scripts (rule not needed for capture
+# itself, only against stuttering when the card's audio is played back live).
+install_wireplumber_rule() {
+	local v
+	v=$(wireplumber --version 2>/dev/null | sed -n 's/.*libwireplumber \([0-9]*\.[0-9]*\).*/\1/p' | head -n 1)
+	if [ -z "$v" ]; then
+		info "WirePlumber not found – audio latency rule skipped"
+		return
+	fi
+	if [ "${v%%.*}" = 0 ] && [ "${v#*.}" -lt 5 ]; then
+		info "WirePlumber $v is older than 0.5 – audio latency rule skipped (live monitoring may stutter)"
+		return
+	fi
+	run install -d "$WP_DIR"
+	run install -m644 "$SRC_DIR/51-mz0380.conf" "$WP_CONF"
+	info "WirePlumber rule installed; it takes effect after the next login"
+	info "(or now, as your normal user: systemctl --user restart wireplumber)"
+}
+
 do_uninstall() {
 	step "Removing $NAME"
 	unload_module
 	remove_dkms
 	run rm -rf /usr/src/$NAME-*
-	run rm -f "$RULE" "$ACP_DIR/mz0380-hdmi.conf" "$PA_DIR/mz0380-hdmi.conf"
+	run rm -f "$RULE" "$ACP_DIR/mz0380-hdmi.conf" "$PA_DIR/mz0380-hdmi.conf" "$WP_CONF"
 	run udevadm control --reload
 	if blacklisted; then
 		info "a 'blacklist $NAME' line is still in /etc/modprobe.d – remove it yourself if you no longer need it"

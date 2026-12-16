@@ -39,7 +39,7 @@ The driver joins the four stripes into one frame.
 | Video | `/dev/videoN`, YUV 4:2:0 (I420), BT.709 limited range, size follows the HDMI source |
 | Tested modes | 1920×1080 @ 60 and 120, 2560×1440 @ 60 and 120, 3840×2160 @ 30 and 60 |
 | Sources | Linux (amdgpu), Windows (AMD driver: RGB, YCbCr 4:4:4 / 4:2:2 / 4:2:0, 8 and 12 bit), Xbox Series X (games and menu, with audio) |
-| Audio | ALSA capture device "Elgato 4K60 Pro MK.1", 48 kHz, 16 bit, stereo |
+| Audio | ALSA capture device "Elgato 4K60 Pro MK.1", 48 kHz, 16 bit, stereo (the card converts 44.1 kHz sources itself) |
 | PipeWire | source "Elgato 4K60 Pro MK.1 HDMI" (with the included profile) |
 | Format change | detected, stream stopped at once, new format announced after 3 s of stable signal (`V4L2_EVENT_SOURCE_CHANGE`) |
 | DV timings | `QUERY_DV_TIMINGS`, `G_DV_TIMINGS` report the incoming mode |
@@ -89,7 +89,7 @@ sudo ./install.sh
 ```
 
 The script installs missing packages (apt, pacman, dnf or zypper; it asks first), builds the module
-with DKMS, installs the audio profile and udev rule, checks Secure Boot signing and the DMA protection,
+with DKMS, installs the audio profile, udev rule and WirePlumber rule, checks Secure Boot signing and the DMA protection,
 and loads the driver. It **never changes your boot loader**; if something is missing it tells you what to do.
 
 * **Update:** `git pull`, then `sudo ./install.sh` again.
@@ -128,6 +128,8 @@ sudo install -m644 mz0380-hdmi.conf /usr/share/alsa-card-profile/mixer/profile-s
 sudo install -m644 mz0380-hdmi.conf /usr/share/pulseaudio/alsa-mixer/profile-sets/     # only if you run PulseAudio
 sudo install -m644 90-mz0380.rules /etc/udev/rules.d/
 sudo udevadm control --reload
+sudo install -Dm644 51-mz0380.conf /etc/wireplumber/wireplumber.conf.d/51-mz0380.conf   # WirePlumber 0.5+
+systemctl --user restart wireplumber                                                    # as normal user
 
 # 5. Load
 sudo modprobe mz0380
@@ -193,6 +195,7 @@ has priority; to be sure, select it as the default input in the sound settings.
 | Module does not load at all on CachyOS | Check `uname -r`: on the `-eac` kernel no self-built module loads. Boot the regular kernel. |
 | No `/dev/video*` | `sudo dmesg \| grep mz0380`; all four functions must report firmware 30.85. |
 | Audio source missing, only "Off"/"Pro Audio" | The audio profile or udev rule is missing: run `sudo ./install.sh` again. |
+| Listening to the card's audio stutters or "morses" (recording is fine) | The WirePlumber rule is missing or not active yet: run `sudo ./install.sh` again, then log in again or `systemctl --user restart wireplumber`. |
 | Image looks washed out (grey black) | See [Limited-range sources](#limited-range-sources-washed-out-image); try `range_fix=2`. |
 | Black image in OBS after a resolution change | Re-select the device in the source properties (see OBS above). |
 | `rmmod`: "Module is in use" | Close OBS (also from the system tray) and every other program using the card. |
@@ -207,22 +210,31 @@ The card converts RGB input as if it were always full range. A source that sends
 assembling the frame, so the output is always BT.709 limited range (black 16, white 235). This costs
 CPU time only while it is active (about 4.7 ms per 3840×2160 frame on a Ryzen 5 5600G).
 
-The signal flags do not reliably tell which range arrives:
+The card does not report which range arrives. Its signal flags only help partly: bit `0x04` means
+full range for sure, bit `0x08` means **HDCP is active** (it says nothing about the range).
+
+> **Work in progress:** the meaning of the flag bits was worked out by reverse engineering and is
+> still being investigated. Confirmed by measurement: `0x02` (negative H-sync), `0x04` (full range),
+> `0x08` (HDCP active). The other bits (`0x01` interlaced, `0x10`–`0x30` colour matrix, `0x40`
+> extra InfoFrame) are taken from Elgato's Windows driver but not verified; the driver does not use them.
+> Experimental work happens on the `dev` branch – use `main` for normal use.
 
 | Source | `flags` | Received | Correction |
 |---|---|---|---|
 | Linux (amdgpu), PC formats such as 1440p, HDMI-VIC 4K30 | `0x14` | full RGB | not needed |
 | Linux (amdgpu), TV formats 1080p, 2160p50/60 | `0x10` | limited RGB | needed |
-| Windows (AMD driver), YCbCr 4:4:4 or RGB full | `0x18` | correct | not needed |
-| Windows (AMD driver), RGB limited | `0x18` | limited RGB | needed |
+| Windows (AMD driver, HDCP on = default), YCbCr 4:4:4 or RGB full | `0x18` | correct | not needed |
+| Windows (AMD driver, HDCP on = default), RGB limited | `0x18` | limited RGB | needed |
+| Windows (AMD driver, HDCP switched off), YCbCr 4:4:4 | `0x10` | correct | **not** needed |
 | Xbox Series X, colour space "Standard" (default), 8 or 12 bit | `0x12` | limited RGB | needed |
 | Xbox Series X, colour space "PC RGB" | `0x12` | full RGB | **not** needed |
 
 The module parameter `range_fix` selects the behaviour:
 
-- `1` (default, auto): correct only when bits `0x04` and `0x08` are both clear – usually limited range.
-  Exception: Xbox with "PC RGB" sends full range with the same flags; there the image becomes too hard
-  (black crushed). Keep the Xbox on "Standard", or use `range_fix=0`.
+- `1` (default, auto): correct only when bits `0x04` and `0x08` are both clear. This is a rule of thumb
+  that fits the default settings of the sources above (Linux, Windows with HDCP, Xbox "Standard").
+  It is wrong for full-range or YCbCr sources without HDCP – e.g. Xbox with "PC RGB", or Windows with
+  HDCP switched off in the graphics driver: the image becomes too hard (black crushed). Use `range_fix=0` there.
 - `2` (always): correct every frame. Use this if the source sends limited-range RGB and the image
   still looks washed out (e.g. Windows with "RGB 4:4:4 limited"). Better: set the source to full RGB or YCbCr 4:4:4.
 - `0` (off).
@@ -251,6 +263,13 @@ memmap=4K$0x60000000 cma=256M@0-4G
 * Boot menu editors usually use a US keyboard layout: `@` is Shift+2, `$` is Shift+4.
 
 The module parameter `allow_no_iommu=1` skips the reservation check – **don't**, unless you know what you are doing.
+
+## Live listening (audio)
+
+The card delivers audio in bursts of 2048 frames. PipeWire's default quantum is 1024, so a playback
+device that follows the card's clock underruns when you listen live. The installer therefore adds a
+WirePlumber rule (`/etc/wireplumber/wireplumber.conf.d/51-mz0380.conf`, WirePlumber 0.5+) that keeps
+the quantum at 2048 (42.7 ms) while the card's audio is in use.
 
 ## Diagnostics
 
