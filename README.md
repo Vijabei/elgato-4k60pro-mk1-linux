@@ -44,6 +44,7 @@ The driver joins the four stripes into one frame.
 | Format change | detected, stream stopped at once, new format announced after 3 s of stable signal (`V4L2_EVENT_SOURCE_CHANGE`) |
 | DV timings | `QUERY_DV_TIMINGS`, `G_DV_TIMINGS` report the incoming mode |
 | Reload | `rmmod` / `modprobe` works without power cycle |
+| Applications | OBS, ffmpeg, VLC, Firefox (WebRTC camera, e.g. for video calls) |
 | V4L2 conformance | `v4l2-compliance -s`: 57/57 tests passed |
 | Colour range | washed-out limited-range sources are corrected automatically (see [below](#limited-range-sources-washed-out-image)) |
 
