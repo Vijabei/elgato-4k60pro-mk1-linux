@@ -43,6 +43,10 @@
 #include <sound/pcm.h>
 
 #define DRV_NAME	"mz0380"
+/* set by the Makefile from PACKAGE_VERSION in dkms.conf */
+#ifndef MZ0380_VERSION
+#define MZ0380_VERSION	"unknown"
+#endif
 #define NFN		4
 
 #define VBUF_SIZE	0x655000	/* per frame buffer, enough for 960×2160 I420 */
@@ -1499,8 +1503,8 @@ static void mz_card_init(struct work_struct *w)
 	c->ready = true;
 	if (device_create_file(&c->main->pdev->dev, &dev_attr_stats))
 		dev_warn(&c->main->pdev->dev, "no stats file\n");
-	dev_info(&c->main->pdev->dev, "ready: %s, audio %s\n", video_device_node_name(&c->vdev),
-		 c->snd ? "yes" : "no");
+	dev_info(&c->main->pdev->dev, "ready: %s, audio %s (driver %s)\n",
+		 video_device_node_name(&c->vdev), c->snd ? "yes" : "no", MZ0380_VERSION);
 	queue_delayed_work(c->wq, &c->poll_work, msecs_to_jiffies(150));
 }
 
@@ -1731,3 +1735,4 @@ module_exit(mz_exit);
 
 MODULE_DESCRIPTION("Elgato Game Capture 4K60 Pro MK.1 (YUAN MZ0380)");
 MODULE_LICENSE("GPL");
+MODULE_VERSION(MZ0380_VERSION);

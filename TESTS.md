@@ -1,0 +1,37 @@
+# Test results
+
+All tests on real hardware with one Elgato 4K60 Pro MK.1, carried out by Vijabei.
+Where a result depends on a fix, the commit is named (e.g. "driver ≥ d41ce7b").
+
+## Machine 1 (2026-12-06): Debian 13, kernel 6.12.118 (gcc), GNOME, Ryzen 7 5700X, X570, card in chipset slot, own IOMMU groups, Secure Boot with MOK
+
+| Test | Result |
+|---|---|
+| Load, all four functions, firmware check | OK, ready after 1.4 s |
+| ffmpeg 2560×1440 @ 60 | 120/120 frames |
+| OBS, 1440p60 source, 31 min recording (1080p60 x264 + AAC) | 110 984 frames, no gap, audio to the end |
+| OBS, 2160p60 source, 13 min recording | 45 454 frames, no gap; every function exactly 60.00 frames/s, audio 23.44 blocks/s (= 48 kHz) |
+| Audio content | test tone audible and level shown in OBS; in the user-space prototype (same buffer handling) a 440 Hz / 1000 Hz tone was reproduced sample-exact, L/R correct, no gaps |
+| Lip sync, latency to monitor | no visible offset; latency to OBS preview at the threshold of perception |
+| Format change 1440p ↔ 2160p while streaming | detected, stream restarted (application must reopen) |
+| `rmmod` + `modprobe` | works without power cycle |
+| CPU load during 4K60 capture + OBS | load average 1.5–3.2 on 16 threads |
+
+## Machine 2 (2026-12-07): CachyOS, kernel 7.3.7 (clang + LTO), KDE Plasma 6.8 (Wayland), Ryzen 5 5600G, B550, RX 6700 XT, card in chipset slot sharing its IOMMU group with USB, SATA and LAN, Secure Boot off
+
+| Test | Result |
+|---|---|
+| Load, firmware check, one blocked write to `0x60000000` per function | OK, also with the shared IOMMU group |
+| 2560×1440 @ 120 (`v4l2-ctl`, 2400 frames) | 2400/2400 frames, 120.17 fps, no drops (driver ≥ d41ce7b; before: 117 fps) |
+| Audio at 2560×1440 @ 120 | test tone 440 Hz / 1000 Hz reproduced, left/right correct, full level |
+| OBS, 1440p120 source, 3 min recording (720p30 x264 + AAC) | no gap, audio to the end, lip sync confirmed against the same video on another PC |
+| Idle | card stops streaming as soon as no program has video or audio open |
+| Black/grey/white test pattern, 1080p60 / 2160p60 (limited range) and 1440p120 / 2160p30 (full range) | black 16, grey 126, white 235 in all four modes with `range_fix` (without: 29 / 124 / 217 for limited range); 2160p60 at 60.00 fps, frame assembly 4.7 ms, no drops |
+| Without IOMMU translation: `iommu=pt` only | refused to load, card left untouched |
+| `iommu=pt memmap=4K$0x60000000` (no `cma=`) | refused: frame buffers cannot be allocated, card left untouched |
+| `iommu=pt memmap=4K$0x60000000 cma=256M@0-4G`, cold boot | loads, start-up write landed in the reserved page (`0x00000001`), 600/600 frames at 120.18 fps, image correct |
+| `install.sh` (pacman, clang kernel): install while blacklisted, then update + load | built, installed, loaded, 600/600 frames, audio source present |
+| Kernel update 7.3.7 → 7.3.8 (pacman) | DKMS rebuilt the module automatically for 7.3.8 (clang) and for the installed LTS kernel 6.18.67 (gcc); after reboot it loaded on its own, 600/600 frames at 120.17 fps, no drops |
+| LTS kernel 6.18.67 (gcc) | loads on its own, 600/600 frames, no drops; the same 1440p120 desktop mode arrives as **limited** range here (flags `0x10`, full range under 7.3), `range_fix` switched on by itself and the image stays correct |
+| Windows PC as source (RX 6950 XT, AMD driver), 2160p60, kernel 6.18 LTS | flags `0x18`; RGB full, YCbCr 4:4:4 8 bpc, YCbCr 4:2:2 12 bpc and YCbCr 4:2:0 8 bpc: test pattern 16 / 126 / 235 without correction, ~60 fps, no drops; RGB limited: washed out with `range_fix=1`, correct with `range_fix=2` |
+| Buffers allocated at 1440p120, source switched to 2160p60; 50 audio open/close cycles during a 2160p60 stream | format kept and QBUF refused until the buffers are released, then the size follows the source; audio: no errors, no drops |

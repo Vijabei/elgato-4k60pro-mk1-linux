@@ -121,6 +121,30 @@ explain_boot_params() {
 EOF
 }
 
+# --- CachyOS Easy Anti-Cheat kernel ---------------------------------------------------------
+
+# linux-cachyos-eac boots with module.sig_enforce=1 and only loads modules signed when the
+# kernel was built, so no self-built (DKMS) module can load on it.
+is_eac_kernel() { [[ "$1" =~ (^|-)eac(-|$) ]]; }
+
+check_eac_kernel() {
+	if is_eac_kernel "$KVER"; then
+		warn "you are running the CachyOS Easy Anti-Cheat kernel ($KVER)."
+		info "It only loads modules signed by CachyOS, so this driver cannot load on it."
+		info "Reboot into the regular linux-cachyos kernel and run this script again there."
+		info "Details: https://wiki.cachyos.org/configuration/easy_anti_cheat/"
+		exit 1
+	fi
+	local k
+	for k in /usr/lib/modules/*; do
+		if is_eac_kernel "$(basename "$k")"; then
+			info "note: the CachyOS Easy Anti-Cheat kernel ($(basename "$k")) is installed. The card"
+			info "works only while a regular kernel is booted; the EAC kernel loads no self-built modules."
+			break
+		fi
+	done
+}
+
 # --- packages --------------------------------------------------------------------------------
 
 PKGS=()
@@ -249,6 +273,7 @@ check_signing() {
 
 do_install() {
 	step "Elgato 4K60 Pro MK.1 driver $NAME $VERSION, kernel $KVER"
+	check_eac_kernel
 	if [ ${#CARD_FUNCS[@]} -eq 0 ]; then
 		warn "no card found (PCI 12ab:0371). Installing anyway; the driver will load when the card is present."
 	else
@@ -265,7 +290,7 @@ do_install() {
 	remove_dkms
 
 	step "Installing the source to /usr/src/$NAME-$VERSION"
-	run rm -rf "/usr/src/$NAME-$VERSION"
+	run rm -rf /usr/src/$NAME-*
 	run install -d "/usr/src/$NAME-$VERSION"
 	run install -m644 "$SRC_DIR/mz0380.c" "$SRC_DIR/Makefile" "$SRC_DIR/dkms.conf" "/usr/src/$NAME-$VERSION/"
 
