@@ -38,3 +38,15 @@ Where a result depends on a fix, the commit is named (e.g. "driver ≥ d41ce7b")
 | `v4l2-compliance` 1.32 with streaming (`-s 120`), 2160p60, kernel 7.3.9 | 57/57 passed (driver ≥ 2026.12.16.1; before: re-setting the current DV timings with buffers allocated was refused); one warning: no `V4L2_CID_DV_RX_POWER_PRESENT` (the card reports signal lock, not +5 V); 720 frames, no drops; USERPTR not supported, DMABUF not tested |
 | VLC 3.0.24 (`cvlc`, V4L2 + PipeWire audio, recording to H.264/AAC), 2160p60, kernel 7.3.9 | 2251 frames in 38 s, after the x264 warm-up (first ~7 s) every interval 16–17 ms; image correct; audio track complete. VLC ignores `--run-time` for live capture with `--sout` |
 | Firefox 162 (WebRTC `getUserMedia`, local test page), 2160p60, kernel 7.3.9 | opens `/dev/video0` directly (V4L2), audio via PipeWire; 3840×2160 @ 60 reported, 55.5 frames/s measured on the page; ~5 frames/s dropped because Firefox returns its buffers too late at 4K (driver side clean). Lower resolutions are scaled by Firefox |
+
+## Xbox Series X as source (2026-12-16), machine 2 (B550, kernel 7.3.9), no monitor on the card's HDMI output
+
+| Test | Result |
+|---|---|
+| Menu and a game, 2160p60, with audio (HDMI audio "stereo uncompressed"), OBS | 59.96 frames/s over 30 s, no drops; audio 48 kHz with game sound; frame assembly incl. range correction avg 5.3 ms |
+| 1080p60 and 1080p120 | detected; 1080p120: 119.94 frames/s over 20 s, no drops. 1440p is not offered by the Xbox (EDID of the card) |
+| Calibration pattern, colour space "Standard", 8 bit | flags `0x12`; reference black 29 without correction, **16** with `range_fix=1` (auto) → limited RGB, correction right |
+| Same, "PC RGB" | flags `0x12` (unchanged); reference black **1** with `range_fix=1` → full RGB, correction wrong; use `range_fix=0` or "Standard" |
+| Same, 12 bit ("Standard") | identical levels to 8 bit, correct; 10 bit not offered by the Xbox |
+| UHD Blu-ray (HDCP) | Xbox shows an HDCP warning and returns to the menu; no signal change, driver unaffected, capture continued |
+| Resolution change while capturing | driver detects and switches within ~6 s; OBS stays black until the source is reopened (OBS ignores `V4L2_EVENT_SOURCE_CHANGE`) |

@@ -37,8 +37,8 @@ The driver joins the four stripes into one frame.
 | | |
 |---|---|
 | Video | `/dev/videoN`, YUV 4:2:0 (I420), BT.709 limited range, size follows the HDMI source |
-| Tested modes | 1920×1080 @ 60, 2560×1440 @ 60 and 120, 3840×2160 @ 30 and 60 |
-| Sources | Linux (amdgpu) and Windows (AMD driver: RGB, YCbCr 4:4:4 / 4:2:2 / 4:2:0, 8 and 12 bit) |
+| Tested modes | 1920×1080 @ 60 and 120, 2560×1440 @ 60 and 120, 3840×2160 @ 30 and 60 |
+| Sources | Linux (amdgpu), Windows (AMD driver: RGB, YCbCr 4:4:4 / 4:2:2 / 4:2:0, 8 and 12 bit), Xbox Series X (games and menu, with audio) |
 | Audio | ALSA capture device "Elgato 4K60 Pro MK.1", 48 kHz, 16 bit, stereo |
 | PipeWire | source "Elgato 4K60 Pro MK.1 HDMI" (with the included profile) |
 | Format change | detected, stream stopped at once, new format announced after 3 s of stable signal (`V4L2_EVENT_SOURCE_CHANGE`) |
@@ -215,11 +215,14 @@ The signal flags do not reliably tell which range arrives:
 | Linux (amdgpu), TV formats 1080p, 2160p50/60 | `0x10` | limited RGB | needed |
 | Windows (AMD driver), YCbCr 4:4:4 or RGB full | `0x18` | correct | not needed |
 | Windows (AMD driver), RGB limited | `0x18` | limited RGB | needed |
+| Xbox Series X, colour space "Standard" (default), 8 or 12 bit | `0x12` | limited RGB | needed |
+| Xbox Series X, colour space "PC RGB" | `0x12` | full RGB | **not** needed |
 
 The module parameter `range_fix` selects the behaviour:
 
-- `1` (default, auto): correct only when bits `0x04` and `0x08` are both clear – the case that is
-  always limited range.
+- `1` (default, auto): correct only when bits `0x04` and `0x08` are both clear – usually limited range.
+  Exception: Xbox with "PC RGB" sends full range with the same flags; there the image becomes too hard
+  (black crushed). Keep the Xbox on "Standard", or use `range_fix=0`.
 - `2` (always): correct every frame. Use this if the source sends limited-range RGB and the image
   still looks washed out (e.g. Windows with "RGB 4:4:4 limited"). Better: set the source to full RGB or YCbCr 4:4:4.
 - `0` (off).
@@ -278,7 +281,9 @@ the other three arrived (a few hundred right after start are normal, the SoCs do
 * After the card was passed to a virtual machine (VFIO), switch the PC off once before using this driver.
 * The card's HDMI output (pass-through) works independently of the driver. Its EDID is what your
   graphics card sees, so the monitor connected to the output decides which modes are offered.
-* Not tested yet: interlaced input, HDR and HDCP-protected sources.
+* HDCP-protected content (UHD Blu-ray, streaming apps) cannot be captured – as with Elgato's own software.
+  An Xbox shows an HDCP warning and refuses to play; the driver keeps running unaffected.
+* Not tested yet: interlaced input and HDR.
 
 ## How this driver was made
 
