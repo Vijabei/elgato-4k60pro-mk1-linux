@@ -210,14 +210,30 @@ The card converts RGB input as if it were always full range. A source that sends
 assembling the frame, so the output is always BT.709 limited range (black 16, white 235). This costs
 CPU time only while it is active (about 4.7 ms per 3840×2160 frame on a Ryzen 5 5600G).
 
-The card does not report which range arrives. Its signal flags only help partly: bit `0x04` means
-full range for sure, bit `0x08` means **HDCP is active** (it says nothing about the range).
+The card reports a flag byte with every signal (`flags` in the kernel log and in `stats`). Its meaning
+is now known from the card's own microcontroller firmware (Nuvoton MCU, taken from Elgato's
+4K Capture Utility and disassembled), and it matches every measurement below:
 
-> **Work in progress:** the meaning of the flag bits was worked out by reverse engineering and is
-> still being investigated. Confirmed by measurement: `0x02` (negative H-sync), `0x04` (full range),
-> `0x08` (HDCP active). The other bits (`0x01` interlaced, `0x10`–`0x30` colour matrix, `0x40`
-> extra InfoFrame) are taken from Elgato's Windows driver but not verified; the driver does not use them.
-> Experimental work happens on the `dev` branch – use `main` for normal use.
+| Bit | Meaning |
+|---|---|
+| `0x01` | interlaced |
+| `0x02` | negative H-sync |
+| `0x04` | **full range according to the source's AVI InfoFrame**: RGB with Q = full, or YCbCr with YQ = full. If the source leaves Q at "default", the MCU applies the HDMI rule: PC formats (no TV video code, e.g. 1440p) are full, TV formats (1080p, 2160p50/60 …) are limited |
+| `0x08` | HDCP active |
+| `0x30` | colour matrix from the InfoFrame: `0x10` BT.709, `0x20` BT.601 variants, `0x30` BT.2020 |
+| `0x40` | change marker (cleared by the MCU after reading) |
+
+Two things cannot be told from the flags:
+
+- **RGB or YCbCr.** The MCU knows it but does not report it, and it cannot be read from the HDMI
+  receiver without disturbing the MCU. The card converts YCbCr correctly; only limited-range RGB needs
+  the correction – so a YCbCr source without `0x04` looks exactly like limited RGB.
+- **Sources that break the rule.** The card's EDID has no "selectable quantization range" entry, so
+  sources are supposed to leave Q at "default". A source that nevertheless sends full RGB on a TV format
+  (Xbox "PC RGB", Windows "RGB full" at 4K60) is indistinguishable from limited RGB for any receiver.
+
+> **Note:** these findings come from reverse engineering. The driver only uses bits `0x02`, `0x04`
+> and `0x08`. Experimental work happens on the `dev` branch – use `main` for normal use.
 
 | Source | `flags` | Received | Correction |
 |---|---|---|---|
@@ -231,8 +247,9 @@ full range for sure, bit `0x08` means **HDCP is active** (it says nothing about 
 
 The module parameter `range_fix` selects the behaviour:
 
-- `1` (default, auto): correct only when bits `0x04` and `0x08` are both clear. This is a rule of thumb
-  that fits the default settings of the sources above (Linux, Windows with HDCP, Xbox "Standard").
+- `1` (default, auto): correct only when bits `0x04` and `0x08` are both clear. `0x04` is exact; using
+  `0x08` (HDCP) is a rule of thumb – Windows with HDCP usually sends YCbCr or full RGB. Together they
+  fit the default settings of the sources above (Linux, Windows with HDCP, Xbox "Standard").
   It is wrong for full-range or YCbCr sources without HDCP – e.g. Xbox with "PC RGB", or Windows with
   HDCP switched off in the graphics driver: the image becomes too hard (black crushed). Use `range_fix=0` there.
 - `2` (always): correct every frame. Use this if the source sends limited-range RGB and the image
