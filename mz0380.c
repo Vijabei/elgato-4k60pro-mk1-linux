@@ -1483,7 +1483,14 @@ static const struct v4l2_file_operations mz_fops = {
 /* ------------------------------------------------------------------ ALSA */
 static const struct snd_pcm_hardware mz_pcm_hw = {
 	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_INTERLEAVED |
-		SNDRV_PCM_INFO_BLOCK_TRANSFER,
+		SNDRV_PCM_INFO_BLOCK_TRANSFER |
+		/*
+		 * The position only advances in whole periods (one card buffer per IRQ). BATCH tells
+		 * user space so; PipeWire then wakes on period IRQs instead of estimating the card
+		 * clock with a timer. Without it a follower output (e.g. live listening on onboard
+		 * audio) ran dry every few seconds and crackled (seen 2026-12-20, cured by disable-tsched).
+		 */
+		SNDRV_PCM_INFO_BATCH,
 	.formats = SNDRV_PCM_FMTBIT_S16_LE,
 	.rates = SNDRV_PCM_RATE_48000,
 	.rate_min = 48000,
