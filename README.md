@@ -8,6 +8,10 @@
 >   `echo 1 | sudo tee /sys/module/mz0380/parameters/edid_read` (own EDID; tested: the MCU firmware returns
 >   only zeros) or `echo 2` (monitor at the HDMI output; tested: valid EDID); result in the kernel log.
 > * `probe_mcu22=1` – logs MCU register 0x22 (tested: always zero on the MK.1).
+> * **V4L2 controls** (untested on hardware): brightness, contrast, saturation and hue in the card
+>   (MCU register 0x16, 128 = neutral), colour range correction (`range_fix`) and colour range in the
+>   card (`hw_range`) as menus, plus read-only status (signal, size, frame rate, HDCP, source range flag,
+>   state of the range correction). Shown by OBS (source properties), `qv4l2` and `v4l2-ctl -l`; no root needed.
 
 A V4L2 + ALSA kernel driver for the first generation of the Elgato 4K60 Pro
 (PCI ID `12ab:0371`, YUAN "MZ0380"). With it the card works in OBS, ffmpeg and
