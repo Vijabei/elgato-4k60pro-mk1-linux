@@ -36,7 +36,7 @@ The driver joins the four stripes into one frame.
 
 | | |
 |---|---|
-| Video | `/dev/videoN`, YUV 4:2:0 (I420), BT.709 limited range, size follows the HDMI source |
+| Video | `/dev/videoN`, YUV 4:2:0 (I420), BT.709 limited range, size follows the HDMI source; optional 4:2:2 (YUYV) up to 2160p30 / 1440p60 / 1080p120, see [4:2:2 capture](#422-capture-sharper-colour) |
 | Tested modes | 1920×1080 @ 60 and 120, 2560×1440 @ 60 and 120, 3840×2160 @ 30 and 60 |
 | Sources | Linux (amdgpu), Windows (AMD driver: RGB, YCbCr 4:4:4 / 4:2:2 / 4:2:0, 8 and 12 bit), Xbox Series X (games and menu, with audio) |
 | Audio | ALSA capture device "Elgato 4K60 Pro MK.1", 48 kHz, 16 bit, stereo (the card converts 44.1 kHz sources itself) |
@@ -46,7 +46,7 @@ The driver joins the four stripes into one frame.
 | Reload | `rmmod` / `modprobe` works without power cycle |
 | Applications | OBS, ffmpeg, VLC, Firefox (WebRTC camera, e.g. for video calls) |
 | V4L2 conformance | `v4l2-compliance -s`: 57/57 tests passed |
-| Colour range | washed-out limited-range sources are corrected automatically (see [below](#limited-range-sources-washed-out-image)) |
+| Colour range | washed-out limited-range sources are corrected automatically (see [below](#limited-range-sources-washed-out-image)), in software or optionally in the card (`hw_range`) |
 
 ## Tested hardware
 
@@ -154,7 +154,8 @@ mz0380 0000:08:00.0: signal: 3840x2160@60 (total 4400x2250, flags 0x10)
 ### OBS
 
 * **Video:** Sources → + → *Video Capture Device (V4L2)* → device *Elgato 4K60 Pro MK.1*.
-  Video format *YUV 4:2:0*, colour range *Limited*.
+  Video format *YUV 4:2:0* (or *YUYV 4:2:2* with `yuv422=1`), colour range *Limited*.
+  Formats marked *(Emulated)* are converted by OBS itself (libv4l2) and only cost CPU – pick the one without that mark.
   Recommended: Settings → Advanced → Colour space *Rec. 709*, range *Limited*;
   Settings → Video → base resolution = source resolution, 60 FPS.
 * **Audio:** Sources → + → *Audio Input Capture (PulseAudio)* → *Elgato 4K60 Pro MK.1 HDMI*.
@@ -258,6 +259,45 @@ The module parameter `range_fix` selects the behaviour:
 
 At runtime: `echo 2 | sudo tee /sys/module/mz0380/parameters/range_fix`;
 permanently: `options mz0380 range_fix=2` in `/etc/modprobe.d/mz0380.conf`.
+
+### Colour range in the card (`hw_range`)
+
+The card can expand (or shrink) the range itself – the same setting as "HDMI Color Range" in Elgato's
+4K Capture Utility. It costs no CPU time, but it is a fixed setting: like `range_fix=2` it does not
+detect what the source sends.
+
+- `0` bypass (default) · `2` expand: for a source that sends **limited RGB** · `1` shrink (the opposite, rarely useful)
+
+Use it instead of the software correction, not together with it:
+
+```sh
+echo 0 | sudo tee /sys/module/mz0380/parameters/range_fix
+echo 2 | sudo tee /sys/module/mz0380/parameters/hw_range
+```
+
+It takes effect at once and stays across format changes. Measured with a black/grey/white pattern from a
+limited-RGB source: 29 / 124 / 217 → **15 / 124 / 232** with `hw_range=2` (the software correction gives
+exactly 16 / 126 / 235; Elgato's expand factor is slightly smaller). Permanently:
+`options mz0380 hw_range=2 range_fix=0` in `/etc/modprobe.d/mz0380.conf`.
+
+## 4:2:2 capture (sharper colour)
+
+By default the driver delivers YUV 4:2:0 (I420): colour has half the resolution in both directions.
+With the load-time parameter `yuv422` the card delivers 4:2:2 (full vertical colour resolution, as
+most HDMI sources send it) wherever its firmware allows it:
+
+| Mode | Format with `yuv422=1` |
+|---|---|
+| up to 2160p30, 1440p60, 1080p120 | YUYV 4:2:2 |
+| 2160p50/60, 1440p120/144 | I420 (the card's 4:2:2 limit is 69.12 Mpixel/s per quarter of the picture) |
+
+```sh
+sudo rmmod mz0380 && sudo modprobe mz0380 yuv422=1     # 2 = UYVY instead of YUYV
+```
+
+Permanently: `options mz0380 yuv422=1` in `/etc/modprobe.d/mz0380.conf`. The format follows the
+source; after a change between a 4:2:2 and a 4:2:0 mode the application has to reopen the device
+(like any resolution change). Costs a little more CPU (about 5 ms per 4K frame) and 33 % more memory bandwidth.
 
 ## Running without IOMMU translation
 

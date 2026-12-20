@@ -59,3 +59,16 @@ Where a result depends on a fix, the commit is named (e.g. "driver ≥ d41ce7b")
 | Windows PC, sound format 44.1 kHz | the AMD driver sends 48 kHz over HDMI anyway; test tone 440.00 / 1000.01 Hz, no gaps |
 | Linux (amdgpu) playing a 44.1 kHz test tone directly to the HDMI port (`aplay -D hw:0,3`, port runs at 44100 Hz) | the card still delivers 48 kHz (one IRQ per 2048 frames, 47 996 Hz measured) with the correct pitch (440.01 / 1000.02 Hz, amplitude as sent, no gaps) → **the card converts to 48 kHz itself** |
 | Live listening via PipeWire (`pw-loopback` to a monitor's HDMI output) | with the default quantum 1024 the output underruns constantly (12 000+ errors, audible stutter); with the WirePlumber rule (`node.latency = 2048/48000`) 0 errors, clean sound. The recording itself is clean either way |
+
+## 4:2:2 capture and colour range in the card (2026-12-19/20), machine 2 (B550, kernel 7.3.9), Windows PC as source
+
+| Test | Result |
+|---|---|
+| `hw_range=2` (expand), limited-RGB source, 1440p60 | black/grey/white 29 / 124 / 217 → 15 / 124 / 232; no blackout, no drops |
+| `hw_range` across a format change 1440p60 → 2160p60 | setting kept by the card, same values after the change |
+| `hw_range=1` (shrink) / `0` (bypass), full-RGB source, 2160p60 | 29 / 124 / 218 / exactly 16 / 126 / 235 |
+| `yuv422=1`, 1080p60, colour test pattern | YUYV, image byte-identical to the reference reconstruction, 60 fps, no drops, 1.4 ms per frame |
+| `yuv422=1`, 1080p120 / 1440p60 / 2160p30 | YUYV at 119.5 / 60.00 / 30.00 fps, no drops, image correct (2160p30: 5 ms per frame) |
+| `yuv422=1`, 2160p60 | stays I420 automatically, 60.02 fps |
+| OBS with `yuv422=1`, 2160p30 | OBS offers *YUYV 4:2:2* (other formats only "Emulated"), image correct and smooth |
+

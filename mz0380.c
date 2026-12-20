@@ -94,6 +94,35 @@ module_param(range_fix, int, 0644);
 MODULE_PARM_DESC(range_fix,
 		 "Expand limited-range RGB (washed-out image): 0 = off, 1 = auto (default), 2 = always");
 
+/*
+ * Colour range conversion in the card itself (tested 2026-12-19). Command 0x1f writes
+ * MCU register 0x16 (I2C 0x64) = range, brightness, contrast, saturation, hue - the same bytes
+ * Elgato's Windows driver sends for the "HDMI Color Range" setting of the 4K Capture Utility
+ * (Bypass 0, Shrink 1, Expand 2). The MCU recomputes the colour matrix of the FPGAs when the
+ * register changes (Expand: luma x 1.159). Applied at init and whenever the value changes.
+ * Expand maps limited RGB to about 15..232 (software range_fix: exactly 16..235) at no CPU cost.
+ * Use it instead of range_fix, not together with it (set range_fix=0).
+ */
+static int hw_range;
+module_param(hw_range, int, 0644);
+MODULE_PARM_DESC(hw_range,
+		 "Colour range conversion in the card: 0 = bypass (default), 1 = shrink, 2 = expand (limited RGB source)");
+
+/*
+ * 4:2:2 capture (tested 2026-12-19/20). The card firmware switches a stripe to 4:2:2
+ * ("YUAN_YUV422") when byte 2 of the 0x29 parameter at 0x08 is 6 instead of 5/7.
+ * It allows at most 69 120 000 pixels/s per stripe (above that it halves the frame rate),
+ * so 4:2:2 is only used up to 2160p30, 1440p60 and 1080p120; faster modes stay I420.
+ * The card delivers the stripe planar (Y, Cb, Cr; tested 2026-12-19); the driver packs it
+ * into YUYV (1) or UYVY (2).
+ * Load-time only (the format must not change while buffers exist).
+ */
+static int yuv422;
+module_param(yuv422, int, 0444);
+MODULE_PARM_DESC(yuv422, "4:2:2 capture up to 2160p30/1440p60/1080p120 (faster modes stay I420): 0 = off (default), 1 = YUYV, 2 = UYVY");
+
+#define YUV422_MAX_PIXRATE	69120000ULL	/* per stripe, from the card firmware */
+
 #define SIG_RANGE_MASK	0x0c	/* signal flags: both clear = source sends limited RGB */
 
 static u8 mz_lut_y[256], mz_lut_c[256];
@@ -126,6 +155,12 @@ struct mz_signal {
 	u8 fps, sync_flags;
 	bool ok;
 };
+
+static bool mz_use_422(const struct mz_signal *s)
+{
+	return yuv422 >= 1 && yuv422 <= 2 && s->ok &&
+	       (u64)(s->hact / 4) * s->vact * s->fps <= YUV422_MAX_PIXRATE;
+}
 
 struct mz_card;
 
@@ -167,6 +202,7 @@ struct mz_card {
 	struct mutex lock;		/* stream state, signal */
 	spinlock_t slock;		/* buffer list, stripe indices */
 	struct mz_signal sig, stream_sig, cand;
+	int hw_range_cur;		/* hw_range value last sent to the MCU */
 	unsigned int cand_n, tick;
 	int users;			/* video + audio */
 	bool streaming;
@@ -480,7 +516,8 @@ static int mz_init_peripherals(struct mz_fn *f)
 			dev_dbg(&f->pdev->dev, "MCU 0x%02x: 0x%08x\n", mcu_reg[i], ans[1]);
 		}
 		for (i = 0; i < 2; i++) {
-			struct mz_par p[] = { { 0x08, 0x00051664 }, { 0x0c, 0x80808000 }, { 0x10, 0x80 },
+			u32 r = clamp(READ_ONCE(hw_range), 0, 2);
+			struct mz_par p[] = { { 0x08, 0x00051664 }, { 0x0c, 0x80808000 | r }, { 0x10, 0x80 },
 					      { 0x14, 0 }, { 0x18, 0 }, { 0x1c, 0 }, { 0x20, 0 }, { 0x24, 0 }, { 0x28, 0 } };
 
 			ret = mz_cmd(f, 0x1f, p, ARRAY_SIZE(p), ans, 1000, true);
@@ -532,6 +569,21 @@ static int mz_read_signal(struct mz_card *c, struct mz_signal *s)
 	return 0;
 }
 
+/* hw_range: write MCU register 0x16 again (range + neutral picture settings) */
+static void mz_set_hw_range(struct mz_card *c, int r)
+{
+	struct mz_par p[] = { { 0x08, 0x00051664 }, { 0x0c, 0x80808000 | r }, { 0x10, 0x80 },
+			      { 0x14, 0 }, { 0x18, 0 }, { 0x1c, 0 }, { 0x20, 0 }, { 0x24, 0 }, { 0x28, 0 } };
+	u32 a[9];
+	int ret;
+
+	ret = mz_cmd(c->main, 0x1f, p, ARRAY_SIZE(p), a, 1000, true);
+	dev_info(&c->main->pdev->dev, "hw_range %d (%s): %d\n", r,
+		 r == 2 ? "expand" : r == 1 ? "shrink" : "bypass", ret);
+	if (!ret)
+		c->hw_range_cur = r;
+}
+
 static bool mz_sig_equal(const struct mz_signal *a, const struct mz_signal *b)
 {
 	return a->ok == b->ok && a->hact == b->hact && a->vact == b->vact && a->fps == b->fps &&
@@ -543,6 +595,9 @@ static int mz_stream_start_fn(struct mz_fn *f, const struct mz_signal *s)
 	u32 fps = s->fps, w4 = s->hact / 4, h = s->vact;
 	u32 mode = (u64)s->htot * s->vtot * fps > 340000000ULL ? 7 : 5;	/* 7 only seen with 4K60 */
 	int n, ret;
+
+	if (mz_use_422(s))
+		mode = 6;	/* planar 4:2:2 */
 
 	w0(f, 0x50, 0); w0(f, 0x54, 0); w0(f, 0x58, 0); w0(f, 0x5c, 0);
 	ret = CMD(f, 0x29, { 0x08, 0x06000000 | mode << 16 | fps << 8 }, { 0x0c, h << 16 | w4 },
@@ -647,10 +702,16 @@ static void mz_fmt_fill(struct v4l2_pix_format *f, const struct mz_signal *s)
 
 	f->width = s->ok ? s->hact : 1920;
 	f->height = s->ok ? s->vact : 1080;
-	f->pixelformat = V4L2_PIX_FMT_YUV420;
 	f->field = V4L2_FIELD_NONE;
-	f->bytesperline = f->width;
-	f->sizeimage = f->width * f->height * 3 / 2;
+	if (mz_use_422(s)) {
+		f->pixelformat = yuv422 == 2 ? V4L2_PIX_FMT_UYVY : V4L2_PIX_FMT_YUYV;
+		f->bytesperline = f->width * 2;
+		f->sizeimage = f->width * f->height * 2;
+	} else {
+		f->pixelformat = V4L2_PIX_FMT_YUV420;
+		f->bytesperline = f->width;
+		f->sizeimage = f->width * f->height * 3 / 2;
+	}
 	f->colorspace = V4L2_COLORSPACE_REC709;
 	f->ycbcr_enc = V4L2_YCBCR_ENC_709;
 	f->quantization = V4L2_QUANTIZATION_LIM_RANGE;
@@ -724,7 +785,8 @@ static void mz_poll(struct work_struct *w)
 			mutex_lock(&c->vlock);
 		if (accepted || mutex_trylock(&c->vlock)) {
 			mutex_lock(&c->lock);
-			if (c->sig.ok && (c->sig.hact != c->fmt.width || c->sig.vact != c->fmt.height)) {
+			if (c->sig.ok && (c->sig.hact != c->fmt.width || c->sig.vact != c->fmt.height ||
+					  mz_use_422(&c->sig) != (c->fmt.pixelformat != V4L2_PIX_FMT_YUV420))) {
 				if (!vb2_is_busy(&c->q))
 					mz_fmt_from_signal(c, &c->sig);
 				else if (accepted)
@@ -737,6 +799,9 @@ static void mz_poll(struct work_struct *w)
 			vb2_queue_error(&c->q);
 		if (event)
 			mz_source_changed(c);
+		i = READ_ONCE(hw_range);
+		if (i >= 0 && i <= 2 && i != c->hw_range_cur)
+			mz_set_hw_range(c, i);
 	}
 	if (++c->tick % 7 == 0)
 		for (i = 0; i < NFN; i++)
@@ -763,11 +828,38 @@ static void mz_copy(u8 *d, const u8 *s, u32 n, const u8 *lut)
 		d[i] = lut[s[i]];
 }
 
+/*
+ * 4:2:2: the card writes each stripe planar (Y w4×h, then Cb and Cr (w4/2)×h, measured
+ * 2026-12-19); one row is packed here into YUYV (yfirst) or UYVY. Luts may be NULL.
+ */
+static void mz_pack422(u8 *d, const u8 *y, const u8 *u, const u8 *v, u32 w, const u8 *ly,
+		       const u8 *lc, bool yfirst)
+{
+	u32 i;
+
+	if (!ly) {
+		for (i = 0; i < w / 2; i++, d += 4) {
+			d[yfirst ? 0 : 1] = y[2 * i];
+			d[yfirst ? 2 : 3] = y[2 * i + 1];
+			d[yfirst ? 1 : 0] = u[i];
+			d[yfirst ? 3 : 2] = v[i];
+		}
+		return;
+	}
+	for (i = 0; i < w / 2; i++, d += 4) {
+		d[yfirst ? 0 : 1] = ly[y[2 * i]];
+		d[yfirst ? 2 : 3] = ly[y[2 * i + 1]];
+		d[yfirst ? 1 : 0] = lc[u[i]];
+		d[yfirst ? 3 : 2] = lc[v[i]];
+	}
+}
+
 static void mz_frame(struct work_struct *w)
 {
 	struct mz_card *c = container_of(w, struct mz_card, frame_work);
 	u32 w4 = c->fmt.width / 4, h = c->fmt.height, W = c->fmt.width;
-	u32 size = W * h * 3 / 2;
+	bool p422 = c->fmt.pixelformat != V4L2_PIX_FMT_YUV420;
+	u32 size = p422 ? W * h * 2 : W * h * 3 / 2;
 	struct mz_buf *b = NULL;
 	const u8 *ly = NULL, *lc = NULL;
 	unsigned long fl;
@@ -790,7 +882,7 @@ static void mz_frame(struct work_struct *w)
 	}
 	/* last line of defence: never write a frame bigger than the buffer */
 	if (!c->streaming || c->stream_sig.hact != W || c->stream_sig.vact != h ||
-	    vb2_plane_size(&b->vb.vb2_buf, 0) < size) {
+	    mz_use_422(&c->stream_sig) != p422 || vb2_plane_size(&b->vb.vb2_buf, 0) < size) {
 		vb2_buffer_done(&b->vb.vb2_buf, VB2_BUF_STATE_ERROR);
 		goto out;
 	}
@@ -811,6 +903,14 @@ static void mz_frame(struct work_struct *w)
 			if (c->fn[i]->pos == k)
 				f = c->fn[i];
 		src = f->vbuf[idx[k]];
+		if (p422) {
+			const u8 *su = src + w4 * h, *sv = su + w4 / 2 * h;
+
+			for (y = 0; y < h; y++)
+				mz_pack422(dst + y * W * 2 + k * w4 * 2, src + y * w4, su + y * (w4 / 2),
+					   sv + y * (w4 / 2), w4, ly, lc, yuv422 == 1);
+			continue;
+		}
 		for (y = 0; y < h; y++)
 			mz_copy(dst + y * W + k * w4, src + y * w4, w4, ly);
 		src += w4 * h;
@@ -939,9 +1039,13 @@ static int mz_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
 
 static int mz_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 {
+	struct mz_card *c = video_drvdata(file);
+
 	if (f->index)
 		return -EINVAL;
-	f->pixelformat = V4L2_PIX_FMT_YUV420;
+	mutex_lock(&c->lock);
+	f->pixelformat = c->fmt.pixelformat;	/* only the format of the current signal */
+	mutex_unlock(&c->lock);
 	return 0;
 }
 
@@ -982,7 +1086,7 @@ static int mz_enum_framesizes(struct file *file, void *fh, struct v4l2_frmsizeen
 {
 	struct mz_card *c = video_drvdata(file);
 
-	if (fs->index || fs->pixel_format != V4L2_PIX_FMT_YUV420)
+	if (fs->index || fs->pixel_format != c->fmt.pixelformat)
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_DISCRETE;
 	fs->discrete.width = c->fmt.width;
@@ -994,7 +1098,7 @@ static int mz_enum_frameintervals(struct file *file, void *fh, struct v4l2_frmiv
 {
 	struct mz_card *c = video_drvdata(file);
 
-	if (fi->index || fi->pixel_format != V4L2_PIX_FMT_YUV420 ||
+	if (fi->index || fi->pixel_format != c->fmt.pixelformat ||
 	    fi->width != c->fmt.width || fi->height != c->fmt.height)
 		return -EINVAL;
 	fi->type = V4L2_FRMIVAL_TYPE_DISCRETE;
