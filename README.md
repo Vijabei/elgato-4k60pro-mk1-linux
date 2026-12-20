@@ -342,6 +342,21 @@ The card delivers audio in bursts of 2048 frames. PipeWire's default quantum is 
 device that follows the card's clock underruns when you listen live. The installer therefore adds a
 WirePlumber rule (`/etc/wireplumber/wireplumber.conf.d/51-mz0380.conf`, WirePlumber 0.5+) that keeps
 the quantum at 2048 (42.7 ms) while the card's audio is in use.
+The driver also marks the capture as *batch* (the position advances in whole 2048-frame blocks), so
+PipeWire wakes on the card's interrupts instead of estimating its clock with a timer. Before that
+(up to 2026.12.20.1) live listening on onboard audio still crackled every few seconds.
+
+To listen live:
+
+```sh
+pw-loopback -C alsa_input.pci-0000_08_00.0.hdmi-stereo-input
+```
+
+(use the node name of your card, see `pactl list short sources`). If it still crackles, check with
+`pw-top` whether the card runs at quantum 1024: another program in the same graph asking for a lower
+latency (e.g. OBS with the card's audio as a source) pulls the quantum down. Close it, or force 2048 for
+the moment with `pw-metadata -n settings 0 clock.force-quantum 2048` (back: `… 0`). Recordings are not
+affected either way – only what you hear live.
 
 ## Diagnostics
 
