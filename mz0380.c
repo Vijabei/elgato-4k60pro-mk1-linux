@@ -216,9 +216,10 @@ struct mz_fn {
 	dma_addr_t vdma[VBUF_N];
 	void *abuf;
 	dma_addr_t adma;
-	int vidx;			/* last filled frame buffer */
+	int vidx;			/* last filled frame buffer, -1 = none since stream start */
 	bool fresh;
 	u64 frames;
+	u64 recovered;			/* frames whose IRQ bit was lost, found via R_VIDX */
 	u64 overruns;			/* stripe replaced before its set was complete */
 };
 
@@ -408,17 +409,29 @@ static irqreturn_t mz_irq(int irq, void *dev)
 	iowrite32(0x400, f->bar0 + R_DOORBELL);
 	if (u & 0x800)
 		complete(&f->cmd_done);
-	if (u & 1) {
+	/*
+	 * Reading R_CAUSE and clearing it is not atomic: a frame that completes
+	 * in between loses its bit 0 (seen on the main function, which also gets
+	 * audio and command IRQs: ~5 frames/min at 1440p120, 2026-12-20).
+	 * The buffer index still advances, so any IRQ that finds the next index
+	 * in R_VIDX counts that frame; its own IRQ, if it still comes, is skipped.
+	 */
+	if (c && (u & 1 || READ_ONCE(f->vidx) >= 0)) {
 		u32 idx = ioread32(f->bar0 + R_VIDX);
+		int last = READ_ONCE(f->vidx);
+		bool next = last >= 0 && idx == (u32)(last + 1) % VBUF_N;
 
-		iowrite8(0, f->bar0 + R_OWN);
-		if (idx < VBUF_N && c) {
+		if (u & 1 || next)
+			iowrite8(0, f->bar0 + R_OWN);
+		if (idx < VBUF_N && (next || (u & 1 && (int)idx != last))) {
 			unsigned long fl;
 			bool all = true;
 			int i;
 
 			spin_lock_irqsave(&c->slock, fl);
-			f->vidx = idx;
+			if (!(u & 1))
+				f->recovered++;
+			WRITE_ONCE(f->vidx, idx);
 			if (f->fresh)
 				f->overruns++;
 			f->fresh = true;
@@ -871,6 +884,8 @@ static int mz_stream_start_locked(struct mz_card *c)
 	c->range_full_seen = false;
 	c->range_frames = 0;
 	c->range_hits = 0;
+	for (i = 0; i < NFN; i++)
+		WRITE_ONCE(c->fn[i]->vidx, -1);
 	ret = mz_stream_start_fn(c->main, &c->sig);
 	for (i = 0; i < NFN && !ret; i++)
 		if (c->fn[i] != c->main)
@@ -1970,8 +1985,9 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 			   c->sets ? div_u64(c->asm_ns, c->sets * 1000) : 0, div_u64(c->asm_ns_max, 1000));
 	for (i = 0; i < NFN; i++)
 		if (c->fn[i])
-			n += sysfs_emit_at(buf, n, "stripe%d %s frames %llu overruns %llu\n", c->fn[i]->pos,
-					   pci_name(c->fn[i]->pdev), c->fn[i]->frames, c->fn[i]->overruns);
+			n += sysfs_emit_at(buf, n, "stripe%d %s frames %llu overruns %llu recovered %llu\n",
+					   c->fn[i]->pos, pci_name(c->fn[i]->pdev), c->fn[i]->frames,
+					   c->fn[i]->overruns, c->fn[i]->recovered);
 	spin_unlock_irqrestore(&c->slock, fl);
 	return n;
 }
@@ -2098,6 +2114,7 @@ static int mz_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	f->main = pdev->subsystem_device == 0x000b;
 	mutex_init(&f->cmd_lock);
 	init_completion(&f->cmd_done);
+	f->vidx = -1;
 
 	ret = pcim_enable_device(pdev);
 	if (ret)

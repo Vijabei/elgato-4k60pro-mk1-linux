@@ -12,6 +12,10 @@
 >   (MCU register 0x16, 128 = neutral), colour range correction (`range_fix`) and colour range in the
 >   card (`hw_range`) as menus, plus read-only status (signal, size, frame rate, HDCP, source range flag,
 >   state of the range correction). Shown by OBS (source properties), `qv4l2` and `v4l2-ctl -l`; no root needed.
+> * **Lost frame IRQ recovery** (always on, untested on hardware): an 8-hour run at 1440p120 lost about
+>   5 output frames per minute (0.07 %) because the main function sometimes misses a frame interrupt
+>   that arrives together with an audio or command interrupt. The driver now also checks the buffer index
+>   on every interrupt. Counted per stripe as `recovered` in the [stats file](#diagnostics).
 
 A V4L2 + ALSA kernel driver for the first generation of the Elgato 4K60 Pro
 (PCI ID `12ab:0371`, YUAN "MZ0380"). With it the card works in OBS, ffmpeg and
