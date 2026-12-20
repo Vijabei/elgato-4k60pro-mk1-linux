@@ -1,5 +1,14 @@
 # mz0380 – Linux driver for the Elgato Game Capture 4K60 Pro **MK.1**
 
+> ⚠️ **This is the `dev` branch: experimental code.** It may send commands to the card that Elgato's
+> Windows driver never sends to the MK.1. In the worst case the card stops responding until the PC is
+> switched off completely. For normal use install from the `main` branch.
+> Current experiments (all off by default):
+> * `edid_read` – reads the card's EDID through the MCU once (read only, never writes):
+>   `echo 1 | sudo tee /sys/module/mz0380/parameters/edid_read` (own EDID; tested: the MCU firmware returns
+>   only zeros) or `echo 2` (monitor at the HDMI output; tested: valid EDID); result in the kernel log.
+> * `probe_mcu22=1` – logs MCU register 0x22 (tested: always zero on the MK.1).
+
 A V4L2 + ALSA kernel driver for the first generation of the Elgato 4K60 Pro
 (PCI ID `12ab:0371`, YUAN "MZ0380"). With it the card works in OBS, ffmpeg and
 any other V4L2/PipeWire application – picture and HDMI audio, up to 3840×2160 @ 60 Hz

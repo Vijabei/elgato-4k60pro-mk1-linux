@@ -124,6 +124,16 @@ static u32 mz_count_fullscale(const u8 *y, u32 cols, u32 rows, u32 stride)
 }
 
 /*
+ * EXPERIMENTAL (dev branch): read MCU register 0x22 (32 bytes) once per accepted signal and log
+ * it. Elgato's Windows driver reads it only when signal flag 0x40 is set (never seen on the MK.1);
+ * it may hold an InfoFrame. Same command (0x1e) as the regular signal query, other register.
+ * Tested 2026-12-17: all 32 bytes 0 at 1440p120 and 1080p60.
+ */
+static bool probe_mcu22;
+module_param(probe_mcu22, bool, 0644);
+MODULE_PARM_DESC(probe_mcu22, "EXPERIMENTAL: log MCU register 0x22 once per signal (default off)");
+
+/*
  * Colour range conversion in the card itself (tested 2026-12-19). Command 0x1f writes
  * MCU register 0x16 (I2C 0x64) = range, brightness, contrast, saturation, hue - the same bytes
  * Elgato's Windows driver sends for the "HDMI Color Range" setting of the 4K Capture Utility
@@ -231,6 +241,7 @@ struct mz_card {
 	struct mutex lock;		/* stream state, signal */
 	spinlock_t slock;		/* buffer list, stripe indices */
 	struct mz_signal sig, stream_sig, cand;
+	bool mcu22_done;		/* probe_mcu22: already logged for this signal */
 	int hw_range_cur;		/* hw_range value last sent to the MCU */
 	unsigned int cand_n, tick;
 	int users;			/* video + audio */
@@ -616,6 +627,128 @@ static void mz_set_hw_range(struct mz_card *c, int r)
 		c->hw_range_cur = r;
 }
 
+static void mz_probe_mcu22(struct mz_card *c)
+{
+	struct mz_par p[] = { { 0x08, 0x00202264 } };	/* 32 bytes, register 0x22, MCU 0x64 */
+	u32 a[9];
+	int ret;
+
+	ret = mz_cmd(c->main, 0x1e, p, 1, a, 500, false);
+	if (ret) {
+		dev_info(&c->main->pdev->dev, "mcu22: command failed: %d\n", ret);
+		return;
+	}
+	dev_info(&c->main->pdev->dev, "mcu22 (flags 0x%02x): %*ph\n", c->sig.sync_flags,
+		 (int)sizeof(a), a);
+}
+
+/*
+ * EXPERIMENTAL (dev branch): read the EDID through the MCU, the same byte sequence as the
+ * Windows driver's ReadEDID (debug property "CustomDebugEdidAccessEnable"). Read only:
+ * the MCU is put into its EDID mode with 12 34 5c (own EDID) or 12 34 62 (EDID of the
+ * monitor at the HDMI output), 256 bytes are read through I2C 0x66, then the mode is left
+ * with cc. The update code (12 34 59) is never sent. Runs in the poll worker, so no
+ * signal query can interleave. Trigger: echo 1 (own) or 2 (monitor) > .../parameters/edid_read
+ */
+static int edid_read;
+module_param(edid_read, int, 0644);
+MODULE_PARM_DESC(edid_read, "EXPERIMENTAL: read EDID via the MCU once: 1 = own, 2 = output monitor (resets to 0)");
+
+/* I2C through command 0x20: write n (<= 8) bytes to the MCU bridge 0x66 */
+static int mz_i2c66_write(struct mz_fn *f, const u8 *b, int n)
+{
+	struct mz_par p[] = { { 0x08, n << 16 | 0x66 }, { 0x0c, 0 }, { 0x10, 0 }, { 0x14, 0 },
+			      { 0x18, 0 }, { 0x1c, 0 }, { 0x20, 0 }, { 0x24, 0 }, { 0x28, 0 } };
+	u32 w[2] = { 0, 0 };
+	u32 ans[9];
+	int i;
+
+	if (n > 8)
+		return -EINVAL;
+	for (i = 0; i < n; i++)
+		w[i / 4] |= (u32)b[i] << (8 * (i % 4));
+	p[1].val = w[0];
+	p[2].val = w[1];
+	return mz_cmd(f, 0x20, p, ARRAY_SIZE(p), ans, 1000, false);
+}
+
+/* read n (<= 32) bytes from the MCU bridge 0x66 */
+static int mz_i2c66_read(struct mz_fn *f, u8 *b, int n)
+{
+	const struct mz_par p[] = { { 0x08, n << 16 | 0x100 | 0x66 } };
+	u32 ans[9];
+	int i, ret;
+
+	if (n > 32)
+		return -EINVAL;
+	ret = mz_cmd(f, 0x20, p, 1, ans, 1000, false);
+	for (i = 0; !ret && i < n; i++)
+		b[i] = ans[1 + i / 4] >> (8 * (i % 4));
+	return ret;
+}
+
+/* MCU request as in the Windows driver: ab 03 <3 bytes>, 150 ms, read 3 bytes */
+static int mz_mcu_req(struct mz_fn *f, u8 a, u8 b, u8 c, u8 *r)
+{
+	const u8 w[5] = { 0x55 << 1 | 1, 3, a, b, c };
+	int ret = mz_i2c66_write(f, w, 5);
+
+	if (ret)
+		return ret;
+	msleep(150);
+	return mz_i2c66_read(f, r, 3);
+}
+
+static void mz_edid_read(struct mz_card *c, int which)
+{
+	struct mz_fn *f = c->main;
+	struct device *dev = &f->pdev->dev;
+	u8 code = which == 2 ? 0x62 : 0x5c;	/* never 0x59 (update) */
+	u8 r[3], *e;
+	int i, ret, sum = 0, sum2 = 0;
+
+	e = kzalloc(256, GFP_KERNEL);
+	if (!e)
+		return;
+	ret = mz_mcu_req(f, 0x12, 0x34, code, r);
+	for (i = 0; !ret && i < 50 && !(r[0] == 0x51 && r[1] == 0x10 && r[2] == 0x35); i++) {
+		msleep(100);
+		ret = mz_i2c66_read(f, r, 3);
+	}
+	dev_info(dev, "edid_read %s: enter %d, answer %3ph after %d polls\n",
+		 which == 2 ? "monitor" : "own", ret, r, i);
+	if (!ret && r[0] == 0x51 && r[1] == 0x10 && r[2] == 0x35) {
+		for (i = 0; i < 256 && !ret; i += 16) {
+			const u8 w[2] = { 0x55, i };
+
+			ret = mz_i2c66_write(f, w, 2);
+			ret = ret ?: mz_i2c66_read(f, e + i, 16);
+		}
+		for (i = 0; i < 128; i++) {
+			sum += e[i];
+			sum2 += e[128 + i];
+		}
+		dev_info(dev, "edid_read: data %d, block sums %02x %02x (00 00 = valid)\n", ret,
+			 (u8)sum, (u8)sum2);
+		for (i = 0; !ret && i < 256; i += 16)
+			dev_info(dev, "edid %02x: %16ph\n", i, e + i);
+	}
+	/* leave the EDID mode in any case: cc f0 <code> as Windows sends it */
+	for (i = 0; i < 3; i++) {
+		ret = mz_mcu_req(f, 0xcc, 0xf0, code, r);
+		if (!ret && r[0] == 0x51 && r[1] == 0x10 && r[2] == 0x31)
+			break;
+		msleep(100);
+	}
+	dev_info(dev, "edid_read: exit %d, answer %3ph after %d tries\n", ret, r, i + 1);
+	{
+		const u8 z[2] = { 0, 0 };
+
+		mz_i2c66_write(f, z, 2);
+	}
+	kfree(e);
+}
+
 static bool mz_sig_equal(const struct mz_signal *a, const struct mz_signal *b)
 {
 	return a->ok == b->ok && a->hact == b->hact && a->vact == b->vact && a->fps == b->fps &&
@@ -805,6 +938,7 @@ static void mz_poll(struct work_struct *w)
 				if (c->users > 0)
 					mz_stream_start_locked(c);
 				accepted = true;
+				c->mcu22_done = false;
 				event = true;
 			}
 		}
@@ -834,9 +968,22 @@ static void mz_poll(struct work_struct *w)
 			vb2_queue_error(&c->q);
 		if (event)
 			mz_source_changed(c);
+		i = READ_ONCE(edid_read);
+		if (i == 1 || i == 2) {
+			WRITE_ONCE(edid_read, 0);
+			mz_edid_read(c, i);
+		} else if (i) {
+			WRITE_ONCE(edid_read, 0);
+		}
 		i = READ_ONCE(hw_range);
 		if (i >= 0 && i <= 2 && i != c->hw_range_cur)
 			mz_set_hw_range(c, i);
+		if (!READ_ONCE(probe_mcu22)) {
+			c->mcu22_done = false;	/* switching it on again probes again */
+		} else if (c->sig.ok && !c->mcu22_done) {
+			c->mcu22_done = true;
+			mz_probe_mcu22(c);
+		}
 	}
 	if (++c->tick % 7 == 0)
 		for (i = 0; i < NFN; i++)
