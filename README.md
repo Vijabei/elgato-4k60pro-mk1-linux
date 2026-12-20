@@ -29,7 +29,9 @@ handled by [sc0710](https://github.com/Nakildias/sc0710), not by this driver.
 driver with an AUR package, NixOS module, Fedora Atomic/SteamOS support and a management tool; the
 sc0710 installer installs it automatically when it finds an MK.1. Both are the same driver at heart
 and both are called `mz0380` – install only one of them. The `ready:` line in `dmesg` shows which
-version is running.
+version is running. The fork started from the state of 7 December 2026; later additions here (frame
+rate fix at 120 Hz, 4:2:2, colour range handling, clean live listening, running without IOMMU) are free
+to be taken over – the goal is one well-packaged driver, not two competing ones.
 
 ## Is this my card?
 
@@ -52,7 +54,7 @@ The driver joins the four stripes into one frame.
 | Video | `/dev/videoN`, YUV 4:2:0 (I420), BT.709 limited range, size follows the HDMI source; optional 4:2:2 (YUYV) up to 2160p30 / 1440p60 / 1080p120, see [4:2:2 capture](#422-capture-sharper-colour) |
 | Tested modes | 1920×1080 @ 60 and 120, 2560×1440 @ 60 and 120, 3840×2160 @ 30 and 60 |
 | Sources | Linux (amdgpu), Windows (AMD driver: RGB, YCbCr 4:4:4 / 4:2:2 / 4:2:0, 8 and 12 bit), Xbox Series X (games and menu, with audio) |
-| Audio | ALSA capture device "Elgato 4K60 Pro MK.1", 48 kHz, 16 bit, stereo (the card converts 44.1 kHz sources itself) |
+| Audio | ALSA capture device "Elgato 4K60 Pro MK.1", 48 kHz, 16 bit, stereo (the card converts 44.1 kHz sources itself); live listening without crackling, see [Live listening](#live-listening-audio) |
 | PipeWire | source "Elgato 4K60 Pro MK.1 HDMI" (with the included profile) |
 | Format change | detected, stream stopped at once, new format announced after 3 s of stable signal (`V4L2_EVENT_SOURCE_CHANGE`) |
 | DV timings | `QUERY_DV_TIMINGS`, `G_DV_TIMINGS` report the incoming mode |
@@ -158,7 +160,7 @@ Expected messages:
 mz0380 0000:08:00.0: main function: firmware 30.85, status 0xaaaaaaaa
 mz0380 0000:09:00.0: secondary function: firmware 30.85, status 0xaaaaaaaa
 ...
-mz0380 0000:08:00.0: ready: video2, audio yes (driver 2026.12.16)
+mz0380 0000:08:00.0: ready: video2, audio yes (driver 2026.12.20.2)
 mz0380 0000:08:00.0: signal: 3840x2160@60 (total 4400x2250, flags 0x10)
 ```
 
@@ -209,7 +211,7 @@ has priority; to be sure, select it as the default input in the sound settings.
 | Module does not load at all on CachyOS | Check `uname -r`: on the `-eac` kernel no self-built module loads. Boot the regular kernel. |
 | No `/dev/video*` | `sudo dmesg \| grep mz0380`; all four functions must report firmware 30.85. |
 | Audio source missing, only "Off"/"Pro Audio" | The audio profile or udev rule is missing: run `sudo ./install.sh` again. |
-| Listening to the card's audio stutters or "morses" (recording is fine) | The WirePlumber rule is missing or not active yet: run `sudo ./install.sh` again, then log in again or `systemctl --user restart wireplumber`. |
+| Listening to the card's audio stutters, crackles or "morses" (recording is fine) | The WirePlumber rule is missing or not active yet: run `sudo ./install.sh` again, then log in again or `systemctl --user restart wireplumber`. Also check that no other program (e.g. OBS) pulls the quantum down, see [Live listening](#live-listening-audio). |
 | Image looks washed out (grey black) | See [Limited-range sources](#limited-range-sources-washed-out-image); try `range_fix=2`. |
 | Black image in OBS after a resolution change | Re-select the device in the source properties (see OBS above). |
 | `rmmod`: "Module is in use" | Close OBS (also from the system tray) and every other program using the card. |
@@ -241,7 +243,8 @@ Two things cannot be told from the flags:
 
 - **RGB or YCbCr.** The MCU knows it but does not report it, and it cannot be read from the HDMI
   receiver without disturbing the MCU. The card converts YCbCr correctly; only limited-range RGB needs
-  the correction – so a YCbCr source without `0x04` looks exactly like limited RGB.
+  the correction – so a YCbCr source without `0x04` looks exactly like limited RGB in the flags.
+  The default `range_fix=3` therefore also checks the picture itself (see below).
 - **Sources that break the rule.** The card's EDID has no "selectable quantization range" entry, so
   sources are supposed to leave Q at "default". A source that nevertheless sends full RGB on a TV format
   (Xbox "PC RGB", Windows "RGB full" at 4K60) is indistinguishable from limited RGB for any receiver.
@@ -393,7 +396,9 @@ the other three arrived (a few hundred right after start are normal, the SoCs do
   graphics card sees, so the monitor connected to the output decides which modes are offered.
 * HDCP-protected content (UHD Blu-ray, streaming apps) cannot be captured – as with Elgato's own software.
   An Xbox shows an HDCP warning and refuses to play; the driver keeps running unaffected.
-* Not tested yet: interlaced input and HDR.
+* HDR: the card's EDID does not offer HDR, so sources send SDR. Elgato's Windows software enables HDR
+  input only by writing a different EDID into the card; this driver never writes the EDID.
+* Not tested yet: interlaced input.
 
 ## How this driver was made
 
