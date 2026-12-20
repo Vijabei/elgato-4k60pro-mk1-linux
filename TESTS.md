@@ -81,3 +81,11 @@ Where a result depends on a fix, the commit is named (e.g. "driver ≥ d41ce7b")
 | Same, `range_fix=3`, 3 stream starts | "content is full scale" ~1.2 s after each start (60 skipped + 10 confirming frames), then 16 / 125 / 234 |
 | RGB 4:4:4 limited, `range_fix=3`, 5 stream starts | correction stays on every time: 16 / 125 / 235 |
 | First version without skipping the start frames | fired wrongly on 2 of 3 stream starts with limited RGB (single frames right after the start) → start frames skipped, 10 frames in a row required |
+
+## Live listening on onboard audio (2026-12-20), machine 2 (B550, kernel 7.3.9), Windows PC as source (Twitch stream, 48 kHz)
+
+| Test | Result |
+|---|---|
+| `pw-loopback` card → onboard analog output, OBS open | quantum 1024 (OBS asks for 1200 frames), output underruns constantly, crackling |
+| Same, OBS closed (quantum 2048), driver without BATCH | output still underruns every 2–5 s (`pw-top` ERR); a recording taken from the card at the same time is clean (no gaps, played back cleanly) |
+| Driver with `SNDRV_PCM_INFO_BATCH` (PipeWire then uses period IRQs, no timer) | no further underruns (ERR unchanged over 30 s), sound clean |
