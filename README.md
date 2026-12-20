@@ -236,25 +236,31 @@ Two things cannot be told from the flags:
 > **Note:** these findings come from reverse engineering. The driver only uses bits `0x02`, `0x04`
 > and `0x08`. Experimental work happens on the `dev` branch – use `main` for normal use.
 
-| Source | `flags` | Received | Correction |
-|---|---|---|---|
-| Linux (amdgpu), PC formats such as 1440p, HDMI-VIC 4K30 | `0x14` | full RGB | not needed |
-| Linux (amdgpu), TV formats 1080p, 2160p50/60 | `0x10` | limited RGB | needed |
-| Windows (AMD driver, HDCP on = default), YCbCr 4:4:4 or RGB full | `0x18` | correct | not needed |
-| Windows (AMD driver, HDCP on = default), RGB limited | `0x18` | limited RGB | needed |
-| Windows (AMD driver, HDCP switched off), YCbCr 4:4:4 | `0x10` | correct | **not** needed |
-| Xbox Series X, colour space "Standard" (default), 8 or 12 bit | `0x12` | limited RGB | needed |
-| Xbox Series X, colour space "PC RGB" | `0x12` | full RGB | **not** needed |
+| Source | `flags` | Received | Correction | `range_fix=3` (default) |
+|---|---|---|---|---|
+| Linux (amdgpu), PC formats such as 1440p, HDMI-VIC 4K30 | `0x14` | full RGB | not needed | off (flag) |
+| Linux (amdgpu), TV formats 1080p, 2160p50/60 | `0x10` | limited RGB | needed | on |
+| Windows (AMD driver, HDCP on = default), YCbCr 4:4:4 or RGB full | `0x18` | correct | not needed | off (flag) |
+| Windows (AMD driver, HDCP on = default), RGB limited | `0x18` | limited RGB | needed | off – use `range_fix=2` |
+| Windows (AMD driver, HDCP switched off), YCbCr 4:4:4 | `0x10` | correct | **not** needed | off after ~1 s (content) |
+| Windows (AMD driver, HDCP switched off), RGB limited | `0x10` | limited RGB | needed | on |
+| Xbox Series X, colour space "Standard" (default), 8 or 12 bit | `0x12` | limited RGB | needed | on |
+| Xbox Series X, colour space "PC RGB" | `0x12` | full RGB | **not** needed | off after ~1 s (content, expected; not yet measured) |
 
 The module parameter `range_fix` selects the behaviour:
 
-- `1` (default, auto): correct only when bits `0x04` and `0x08` are both clear. `0x04` is exact; using
-  `0x08` (HDCP) is a rule of thumb – Windows with HDCP usually sends YCbCr or full RGB. Together they
-  fit the default settings of the sources above (Linux, Windows with HDCP, Xbox "Standard").
-  It is wrong for full-range or YCbCr sources without HDCP – e.g. Xbox with "PC RGB", or Windows with
-  HDCP switched off in the graphics driver: the image becomes too hard (black crushed). Use `range_fix=0` there.
-- `2` (always): correct every frame. Use this if the source sends limited-range RGB and the image
-  still looks washed out (e.g. Windows with "RGB 4:4:4 limited"). Better: set the source to full RGB or YCbCr 4:4:4.
+- `3` (default, flags + content check): like `1`, but the driver also looks at the picture. Limited RGB
+  that the card converted as full range can never contain real black (Y ≤ 16) or real white (Y ≥ 235).
+  When enough of them appear in 10 frames in a row, the source is full range and the correction is
+  switched off until the next stream start (`dmesg`: "content is full scale"; `stats`: "content: full
+  scale seen"). The first second of every stream (60 frames, which can be the card's own start-up
+  pictures) is ignored, so the auto rule of `1` applies there. A scene without black or white (dark
+  grey, a fade-in) proves nothing and stays corrected until black or white appears.
+- `1` (flags only): correct only when bits `0x04` and `0x08` are both clear. `0x04` is exact; using
+  `0x08` (HDCP) is a rule of thumb – Windows with HDCP usually sends YCbCr or full RGB. It is wrong for
+  full-range or YCbCr sources without HDCP (Xbox "PC RGB", Windows with HDCP switched off): black crushed.
+- `2` (always): correct every frame. Use this if the source sends limited-range RGB and still reports
+  `0x04` or `0x08` (e.g. Windows "RGB 4:4:4 limited" with HDCP). Better: set the source to full RGB or YCbCr 4:4:4.
 - `0` (off).
 
 At runtime: `echo 2 | sudo tee /sys/module/mz0380/parameters/range_fix`;

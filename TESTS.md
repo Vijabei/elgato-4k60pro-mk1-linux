@@ -72,3 +72,12 @@ Where a result depends on a fix, the commit is named (e.g. "driver ≥ d41ce7b")
 | `yuv422=1`, 2160p60 | stays I420 automatically, 60.02 fps |
 | OBS with `yuv422=1`, 2160p30 | OBS offers *YUYV 4:2:2* (other formats only "Emulated"), image correct and smooth |
 
+
+## Content check for the colour range (`range_fix=3`, 2026-12-20), machine 2 (B550, kernel 7.3.9), Windows PC 2160p60, HDCP switched off (flags `0x10`)
+
+| Test | Result |
+|---|---|
+| YCbCr 4:4:4, black/grey/white pattern, `range_fix=1` | correction fires wrongly: 1 / 128 / 254 |
+| Same, `range_fix=3`, 3 stream starts | "content is full scale" ~1.2 s after each start (60 skipped + 10 confirming frames), then 16 / 125 / 234 |
+| RGB 4:4:4 limited, `range_fix=3`, 5 stream starts | correction stays on every time: 16 / 125 / 235 |
+| First version without skipping the start frames | fired wrongly on 2 of 3 stream starts with limited RGB (single frames right after the start) → start frames skipped, 10 frames in a row required |

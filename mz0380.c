@@ -86,13 +86,42 @@ MODULE_PARM_DESC(allow_no_iommu, "Load without IOMMU DMA translation even if 0x6
  *   0x10 Linux amdgpu, CEA formats (1080p, 4K50/60), limited RGB     -> washed out
  *   0x18 Windows AMD driver, YCbCr 4:4:4 or full RGB                  -> correct
  *   0x18 Windows AMD driver, limited RGB                               -> washed out
- * Mode 1 (auto) corrects only when both bits are clear, the one case known to be always limited.
+ *   0x10 Windows AMD driver with HDCP off, YCbCr 4:4:4                -> correct
+ *   0x10 Windows AMD driver with HDCP off, limited RGB                 -> washed out
+ * Mode 1 (flags only) corrects when both bits are clear.
  * Mode 2 corrects every frame (for sources set to limited RGB that report 0x08 or 0x04).
+ * Mode 3 (default, tested 2026-12-20) = mode 1 + content check, because flags 0x10 also come
+ * with full-scale sources (YCbCr without HDCP, full RGB on a CE timing). Before copying, the
+ * stripes are sampled: limited RGB that the card converted as full range can only give Y 29..218
+ * (RGB 16..235; footroom 1..15 gives Y 17..28, headroom up to 254 gives Y <= 234). Y <= 16 (true
+ * black) or Y >= 235 therefore proves that the frame is already full scale. Once at least
+ * RANGE_PROOF_PX sampled pixels show it in RANGE_PROOF_FRAMES consecutive frames (after skipping
+ * the first RANGE_SKIP_FRAMES of a stream, which can be the card's own start-up pictures), the
+ * correction stays off until the next stream start. Content without black or white (a dark-grey
+ * scene, a fade) cannot prove anything and stays corrected.
  */
-static int range_fix = 1;
+static int range_fix = 3;
 module_param(range_fix, int, 0644);
 MODULE_PARM_DESC(range_fix,
-		 "Expand limited-range RGB (washed-out image): 0 = off, 1 = auto (default), 2 = always");
+		 "Expand limited-range RGB (washed-out image): 0 = off, 1 = by flags, 2 = always, 3 = by flags + content check (default)");
+
+#define RANGE_PROOF_PX		256	/* sampled pixels outside Y 17..234 needed to prove full scale */
+#define RANGE_SKIP_FRAMES	60	/* frames ignored after a stream start (card start-up pictures) */
+#define RANGE_PROOF_FRAMES	10	/* consecutive frames that must show the proof */
+
+/* count sampled luma values that limited RGB converted as full range cannot produce */
+static u32 mz_count_fullscale(const u8 *y, u32 cols, u32 rows, u32 stride)
+{
+	u32 r, x, n = 0;
+
+	for (r = 0; r < rows; r += 4)
+		for (x = 0; x < cols; x += 4) {
+			u8 v = y[r * stride + x];
+
+			n += v <= 16 || v >= 235;
+		}
+	return n;
+}
 
 /*
  * Colour range conversion in the card itself (tested 2026-12-19). Command 0x1f writes
@@ -230,6 +259,9 @@ struct mz_card {
 	u64 sets;			/* frames delivered to the application */
 	u64 asm_ns, asm_ns_max;		/* time spent assembling frames (sum, maximum) */
 	bool range_fixed;		/* last frame was range-corrected */
+	bool range_full_seen;		/* range_fix=3: content proved full scale in this stream */
+	unsigned int range_frames;	/* range_fix=3: frames since stream start */
+	unsigned int range_hits;	/* range_fix=3: consecutive frames with proof */
 };
 
 static LIST_HEAD(mz_cards);
@@ -650,6 +682,9 @@ static int mz_stream_start_locked(struct mz_card *c)
 	if (!c->sig.ok)
 		return -ENOLINK;
 	c->stream_sig = c->sig;
+	c->range_full_seen = false;
+	c->range_frames = 0;
+	c->range_hits = 0;
 	ret = mz_stream_start_fn(c->main, &c->sig);
 	for (i = 0; i < NFN && !ret; i++)
 		if (c->fn[i] != c->main)
@@ -888,7 +923,29 @@ static void mz_frame(struct work_struct *w)
 	}
 	t0 = ktime_get_ns();
 	mode = READ_ONCE(range_fix);
-	c->range_fixed = mode >= 2 || (mode == 1 && !(c->stream_sig.sync_flags & SIG_RANGE_MASK));
+	c->range_fixed = mode == 2 || ((mode == 1 || mode == 3) &&
+					 !(c->stream_sig.sync_flags & SIG_RANGE_MASK));
+	if (c->range_fixed && mode == 3) {
+		u32 n = 0;
+
+		if (!c->range_full_seen && ++c->range_frames > RANGE_SKIP_FRAMES) {
+			for (k = 0; k < NFN; k++) {
+				const u8 *src = c->fn[k]->vbuf[idx[c->fn[k]->pos]];
+
+				/* the Y plane comes first in I420 and in the card's planar 4:2:2 */
+				n += mz_count_fullscale(src, w4, h, w4);
+			}
+			c->range_hits = n >= RANGE_PROOF_PX ? c->range_hits + 1 : 0;
+			if (c->range_hits >= RANGE_PROOF_FRAMES) {
+				c->range_full_seen = true;
+				dev_info(&c->main->pdev->dev,
+					 "range_fix: content is full scale (%u sampled pixels outside Y 17..234), no correction for this stream\n",
+					 n);
+			}
+		}
+		if (c->range_full_seen)
+			c->range_fixed = false;
+	}
 	if (c->range_fixed) {
 		ly = mz_lut_y;
 		lc = mz_lut_c;
@@ -1554,8 +1611,9 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 			   c->sig.fps, c->sig.sync_flags);
 	n += sysfs_emit_at(buf, n, "delivered %llu\ndrop_no_buffer %llu\ndrop_busy %llu\n",
 			   c->sets, c->drops, c->drops_busy);
-	n += sysfs_emit_at(buf, n, "range_fix %s\nassembly_us avg %llu max %llu\n",
+	n += sysfs_emit_at(buf, n, "range_fix %s%s\nassembly_us avg %llu max %llu\n",
 			   c->range_fixed ? "active" : "inactive",
+			   c->range_full_seen ? " (content: full scale seen)" : "",
 			   c->sets ? div_u64(c->asm_ns, c->sets * 1000) : 0, div_u64(c->asm_ns_max, 1000));
 	for (i = 0; i < NFN; i++)
 		if (c->fn[i])
