@@ -89,3 +89,24 @@ Where a result depends on a fix, the commit is named (e.g. "driver ≥ d41ce7b")
 | `pw-loopback` card → onboard analog output, OBS open | quantum 1024 (OBS asks for 1200 frames), output underruns constantly, crackling |
 | Same, OBS closed (quantum 2048), driver without BATCH | output still underruns every 2–5 s (`pw-top` ERR); a recording taken from the card at the same time is clean (no gaps, played back cleanly) |
 | Driver with `SNDRV_PCM_INFO_BATCH` (PipeWire then uses period IRQs, no timer) | no further underruns (ERR unchanged over 30 s), sound clean |
+
+## 8-hour run and lost frame interrupts (2026-12-20/21), machine 2 (B550, kernel 7.3.9), Windows PC 1440p120, video and audio read and discarded
+
+| Test | Result |
+|---|---|
+| 8 h with driver 2026.12.20.2 | no abort, signal never lost, kernel log empty, no memory leak visible, `drop_*` 0; but ~5 output frames per minute (0.07 %) missing: the main function reported ~2430 frames fewer than the other three |
+| 10 min with the frame recovery (development build 2026.12.21-dev) | 70 frames recovered on the main function, 2 output frames missing, 120.17 fps on average, kernel log empty |
+
+## Picture controls (2026-12-21), machine 2 (B550, kernel 7.3.9), Windows PC 1440p120, development build 2026.12.21-dev
+
+| Test | Result |
+|---|---|
+| Brightness, black/grey/white pattern | shifts Y by (value − 128) |
+| Contrast | multiplies Y by value / 128 (from 0, not from 16) |
+| Saturation, colour pattern | multiplies U/V by value / 128 (0 = grey; strong colours clip above 128) |
+| Hue | rotates all colours by ~0.48° per step (0 → +62°, 255 → −62°), brightness and saturation unchanged |
+| All back to 128 | same values as before |
+| Colour Range Correction → "Always" with limited RGB announced as full range | washed-out picture corrected at once |
+| `qv4l2` and OBS source properties | all controls present and working |
+| `v4l2-compliance -s`, also with 2026.12.21 | 57/57 passed, one known warning (`V4L2_CID_DV_RX_POWER_PRESENT`) |
+| 2026.12.21: 100 s video and audio, second half with ~30 brightness changes per second | 12018 frames, none missing, 120.17 fps, kernel log empty; the picture follows a dragged slider almost smoothly |
