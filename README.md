@@ -12,7 +12,7 @@
 A V4L2 + ALSA kernel driver for the first generation of the Elgato 4K60 Pro
 (PCI ID `12ab:0371`, YUAN "MZ0380"). With it the card works in OBS, ffmpeg and
 any other V4L2/PipeWire application – picture and HDMI audio, up to 3840×2160 @ 60 Hz
-and 2560×1440 @ 120 Hz, without dropped frames.
+and 2560×1440 @ 120 Hz, practically without dropped frames (last measured: 2 missing in 10 minutes at 120 Hz).
 
 Tested with one card on two machines (AMD X570 and B550; Debian 13 and CachyOS; kernels 6.12 to 7.3;
 with and without IOMMU translation), including half-hour OBS recordings without a single lost frame.
