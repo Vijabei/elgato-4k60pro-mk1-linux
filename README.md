@@ -49,6 +49,7 @@ The driver joins the four stripes into one frame.
 | Applications | OBS, ffmpeg, VLC, Firefox (WebRTC camera, e.g. for video calls) |
 | V4L2 conformance | `v4l2-compliance -s`: 57/57 tests passed |
 | Colour range | washed-out limited-range sources are corrected automatically (see [below](#limited-range-sources-washed-out-image)), in software or optionally in the card (`hw_range`) |
+| Picture controls | brightness, contrast, saturation, hue and colour range, plus signal status, in OBS, `qv4l2` and `v4l2-ctl` – see [Picture controls](#picture-controls-and-status) |
 
 ## Tested hardware
 
@@ -147,7 +148,7 @@ Expected messages:
 mz0380 0000:08:00.0: main function: firmware 30.85, status 0xaaaaaaaa
 mz0380 0000:09:00.0: secondary function: firmware 30.85, status 0xaaaaaaaa
 ...
-mz0380 0000:08:00.0: ready: video2, audio yes (driver 2026.12.20.2)
+mz0380 0000:08:00.0: ready: video2, audio yes (driver 2026.12.21)
 mz0380 0000:08:00.0: signal: 3840x2160@60 (total 4400x2250, flags 0x10)
 ```
 
@@ -199,12 +200,27 @@ has priority; to be sure, select it as the default input in the sound settings.
 | No `/dev/video*` | `sudo dmesg \| grep mz0380`; all four functions must report firmware 30.85. |
 | Audio source missing, only "Off"/"Pro Audio" | The audio profile or udev rule is missing: run `sudo ./install.sh` again. |
 | Listening to the card's audio stutters, crackles or "morses" (recording is fine) | The WirePlumber rule is missing or not active yet: run `sudo ./install.sh` again, then log in again or `systemctl --user restart wireplumber`. Also check that no other program (e.g. OBS) pulls the quantum down, see [Live listening](#live-listening-audio). |
-| Image looks washed out (grey black) | See [Limited-range sources](#limited-range-sources-washed-out-image); try `range_fix=2`. |
+| Image looks washed out (grey black) | See [Limited-range sources](#limited-range-sources-washed-out-image); try `range_fix=2` (control "Colour Range Correction" → "Always"). |
 | Black image in OBS after a resolution change | Re-select the device in the source properties (see OBS above). |
 | `rmmod`: "Module is in use" | Close OBS (also from the system tray) and every other program using the card. |
 
 For bug reports please include your distribution, kernel version, mainboard, the `mz0380` lines from
 `dmesg` and the [stats file](#diagnostics).
+
+## Picture controls and status
+
+The driver offers V4L2 controls. OBS shows them in the source properties, `qv4l2 -d /dev/video0` as a
+small control window with live picture, and on the command line `v4l2-ctl -d /dev/video0 -L` lists them.
+No root needed.
+
+- **Brightness, Contrast, Saturation, Hue** (0–255, **128 = neutral**): done by the card itself, no CPU
+  time. Example: `v4l2-ctl -d /dev/video0 -c brightness=140`
+- **Colour Range Correction**: the same as `range_fix` below.
+- **Colour Range in Card**: the same as `hw_range` below.
+- **Read-only status**: signal (size, refresh rate, flags), HDCP, the range the source announces, and
+  whether the range correction is active.
+
+The settings last until the driver is reloaded. They apply to every application that uses the card.
 
 ## Limited-range sources (washed-out image)
 
@@ -266,7 +282,8 @@ The module parameter `range_fix` selects the behaviour:
   `0x04` or `0x08` (e.g. Windows "RGB 4:4:4 limited" with HDCP). Better: set the source to full RGB or YCbCr 4:4:4.
 - `0` (off).
 
-At runtime: `echo 2 | sudo tee /sys/module/mz0380/parameters/range_fix`;
+At runtime: the control "Colour Range Correction" (see [above](#picture-controls-and-status)) or
+`echo 2 | sudo tee /sys/module/mz0380/parameters/range_fix`;
 permanently: `options mz0380 range_fix=2` in `/etc/modprobe.d/mz0380.conf`.
 
 ### Colour range in the card (`hw_range`)
@@ -364,7 +381,7 @@ drop_no_buffer 0
 drop_busy 0
 range_fix inactive
 assembly_us avg 880 max 2033
-stripe3 0000:08:00.0 frames 2542 overruns 113
+stripe3 0000:08:00.0 frames 2542 overruns 113 recovered 1
 ...
 ```
 
@@ -372,6 +389,8 @@ stripe3 0000:08:00.0 frames 2542 overruns 113
 not return its buffers in time; `drop_busy`: lost because the previous frame was still being assembled.
 Per stripe, `frames` counts frames from each SoC and `overruns` how often a stripe was replaced before
 the other three arrived (a few hundred right after start are normal, the SoCs do not start at the same moment).
+`recovered` counts frames whose interrupt was lost and that the driver found through the buffer index;
+a few per minute on the main function are normal while audio is running.
 
 ## Good to know
 

@@ -153,6 +153,7 @@ MODULE_PARM_DESC(yuv422, "4:2:2 capture up to 2160p30/1440p60/1080p120 (faster m
 #define YUV422_MAX_PIXRATE	69120000ULL	/* per stripe, from the card firmware */
 
 #define SIG_RANGE_MASK	0x0c	/* signal flags: both clear = source sends limited RGB */
+#define SIG_FULL_RANGE	0x04	/* signal flags: full range according to the AVI InfoFrame */
 
 static u8 mz_lut_y[256], mz_lut_c[256];
 
@@ -205,9 +206,10 @@ struct mz_fn {
 	dma_addr_t vdma[VBUF_N];
 	void *abuf;
 	dma_addr_t adma;
-	int vidx;			/* last filled frame buffer */
+	int vidx;			/* last filled frame buffer, -1 = none since stream start */
 	bool fresh;
 	u64 frames;
+	u64 recovered;			/* frames whose IRQ bit was lost, found via R_VIDX */
 	u64 overruns;			/* stripe replaced before its set was complete */
 };
 
@@ -225,13 +227,20 @@ struct mz_card {
 	bool ready, dead;
 	struct work_struct init_work;
 	struct delayed_work poll_work;
+	struct work_struct pic_work;	/* picture controls, same ordered queue as poll_work */
 	struct work_struct frame_work;
 	struct workqueue_struct *wq;	/* init and signal polling (sleeps) */
 	struct workqueue_struct *fwq;	/* frame assembly only, never blocked by polling */
 	struct mutex lock;		/* stream state, signal */
 	spinlock_t slock;		/* buffer list, stripe indices */
 	struct mz_signal sig, stream_sig, cand;
-	int hw_range_cur;		/* hw_range value last sent to the MCU */
+	/*
+	 * MCU register 0x16 (I2C 0x64): range, brightness, contrast, saturation, hue.
+	 * pic_req is set by the V4L2 controls, pic_work writes it to the card when it differs.
+	 */
+	u8 pic_req[5], pic_cur[5];
+	int range_mode;			/* range_fix of this card (V4L2 control) */
+	int rf_param, hr_param;		/* module parameter values last seen */
 	unsigned int cand_n, tick;
 	int users;			/* video + audio */
 	bool streaming;
@@ -240,6 +249,8 @@ struct mz_card {
 	/* V4L2 */
 	struct v4l2_device v4l2;
 	struct video_device vdev;
+	struct v4l2_ctrl_handler hdl;
+	struct v4l2_ctrl *c_rf, *c_hr, *c_sig, *c_w, *c_h, *c_fps, *c_hdcp, *c_srange, *c_rstate;
 	struct vb2_queue q;
 	struct mutex vlock;
 	struct list_head bufs;
@@ -388,17 +399,29 @@ static irqreturn_t mz_irq(int irq, void *dev)
 	iowrite32(0x400, f->bar0 + R_DOORBELL);
 	if (u & 0x800)
 		complete(&f->cmd_done);
-	if (u & 1) {
+	/*
+	 * Reading R_CAUSE and clearing it is not atomic: a frame that completes
+	 * in between loses its bit 0 (seen on the main function, which also gets
+	 * audio and command IRQs: ~5 frames/min at 1440p120, 2026-12-20).
+	 * The buffer index still advances, so any IRQ that finds the next index
+	 * in R_VIDX counts that frame; its own IRQ, if it still comes, is skipped.
+	 */
+	if (c && (u & 1 || READ_ONCE(f->vidx) >= 0)) {
 		u32 idx = ioread32(f->bar0 + R_VIDX);
+		int last = READ_ONCE(f->vidx);
+		bool next = last >= 0 && idx == (u32)(last + 1) % VBUF_N;
 
-		iowrite8(0, f->bar0 + R_OWN);
-		if (idx < VBUF_N && c) {
+		if (u & 1 || next)
+			iowrite8(0, f->bar0 + R_OWN);
+		if (idx < VBUF_N && (next || (u & 1 && (int)idx != last))) {
 			unsigned long fl;
 			bool all = true;
 			int i;
 
 			spin_lock_irqsave(&c->slock, fl);
-			f->vidx = idx;
+			if (!(u & 1))
+				f->recovered++;
+			WRITE_ONCE(f->vidx, idx);
 			if (f->fresh)
 				f->overruns++;
 			f->fresh = true;
@@ -601,19 +624,74 @@ static int mz_read_signal(struct mz_card *c, struct mz_signal *s)
 	return 0;
 }
 
-/* hw_range: write MCU register 0x16 again (range + neutral picture settings) */
-static void mz_set_hw_range(struct mz_card *c, int r)
+/*
+ * Write MCU register 0x16 (range, brightness, contrast, saturation, hue) when the wanted values
+ * differ from the last written ones - the same command as at init and as Elgato's "HDMI Color
+ * Range" and picture settings.
+ */
+static void mz_set_picture(struct mz_card *c)
 {
-	struct mz_par p[] = { { 0x08, 0x00051664 }, { 0x0c, 0x80808000 | r }, { 0x10, 0x80 },
-			      { 0x14, 0 }, { 0x18, 0 }, { 0x1c, 0 }, { 0x20, 0 }, { 0x24, 0 }, { 0x28, 0 } };
-	u32 a[9];
-	int ret;
+	u8 v[5];
+	int i, ret;
 
-	ret = mz_cmd(c->main, 0x1f, p, ARRAY_SIZE(p), a, 1000, true);
-	dev_info(&c->main->pdev->dev, "hw_range %d (%s): %d\n", r,
-		 r == 2 ? "expand" : r == 1 ? "shrink" : "bypass", ret);
-	if (!ret)
-		c->hw_range_cur = r;
+	for (i = 0; i < 5; i++)
+		v[i] = READ_ONCE(c->pic_req[i]);
+	if (!memcmp(v, c->pic_cur, sizeof(v)))
+		return;
+	{
+		struct mz_par p[] = { { 0x08, 0x00051664 },
+				      { 0x0c, v[0] | v[1] << 8 | v[2] << 16 | (u32)v[3] << 24 },
+				      { 0x10, v[4] }, { 0x14, 0 }, { 0x18, 0 }, { 0x1c, 0 }, { 0x20, 0 },
+				      { 0x24, 0 }, { 0x28, 0 } };
+		u32 a[9];
+
+		ret = mz_cmd(c->main, 0x1f, p, ARRAY_SIZE(p), a, 1000, true);
+	}
+	dev_dbg(&c->main->pdev->dev,
+		"picture: range %s, brightness %u, contrast %u, saturation %u, hue %u: %d\n",
+		v[0] == 2 ? "expand" : v[0] == 1 ? "shrink" : "bypass", v[1], v[2], v[3], v[4], ret);
+	if (!ret) {
+		memcpy(c->pic_cur, v, sizeof(v));
+	} else {
+		dev_warn(&c->main->pdev->dev, "picture settings not accepted by the card (%d)\n", ret);
+		memcpy(c->pic_req, c->pic_cur, sizeof(v));	/* don't retry every 150 ms */
+	}
+}
+
+/* one run writes the newest values, so dragging a slider never piles up commands */
+static void mz_pic_work(struct work_struct *w)
+{
+	struct mz_card *c = container_of(w, struct mz_card, pic_work);
+
+	if (!c->dead && !c->main->gone)
+		mz_set_picture(c);
+}
+
+/* status controls (read only), updated by mz_poll; the V4L2 core sends events on changes */
+static void mz_update_status(struct mz_card *c)
+{
+	struct mz_signal s;
+	bool streaming, fixed, full;
+	char buf[64];
+
+	mutex_lock(&c->lock);
+	s = c->sig;
+	streaming = c->streaming;
+	fixed = c->range_fixed;
+	full = c->range_full_seen;
+	mutex_unlock(&c->lock);
+	if (s.ok)
+		snprintf(buf, sizeof(buf), "%ux%u @ %u Hz (total %ux%u), flags 0x%02x",
+			 s.hact, s.vact, s.fps, s.htot, s.vtot, s.sync_flags);
+	else
+		strscpy(buf, "no signal", sizeof(buf));
+	v4l2_ctrl_s_ctrl_string(c->c_sig, buf);
+	v4l2_ctrl_s_ctrl(c->c_w, s.ok ? s.hact : 0);
+	v4l2_ctrl_s_ctrl(c->c_h, s.ok ? s.vact : 0);
+	v4l2_ctrl_s_ctrl(c->c_fps, s.ok ? s.fps : 0);
+	v4l2_ctrl_s_ctrl(c->c_hdcp, s.ok && (s.sync_flags & 0x08));
+	v4l2_ctrl_s_ctrl(c->c_srange, !s.ok ? 0 : (s.sync_flags & SIG_FULL_RANGE) ? 2 : 1);
+	v4l2_ctrl_s_ctrl(c->c_rstate, !streaming ? 0 : fixed ? 2 : full ? 3 : 1);
 }
 
 static bool mz_sig_equal(const struct mz_signal *a, const struct mz_signal *b)
@@ -685,6 +763,8 @@ static int mz_stream_start_locked(struct mz_card *c)
 	c->range_full_seen = false;
 	c->range_frames = 0;
 	c->range_hits = 0;
+	for (i = 0; i < NFN; i++)
+		WRITE_ONCE(c->fn[i]->vidx, -1);
 	ret = mz_stream_start_fn(c->main, &c->sig);
 	for (i = 0; i < NFN && !ret; i++)
 		if (c->fn[i] != c->main)
@@ -834,9 +914,21 @@ static void mz_poll(struct work_struct *w)
 			vb2_queue_error(&c->q);
 		if (event)
 			mz_source_changed(c);
+		/* a module parameter written at runtime moves the control (and so takes effect) */
+		i = READ_ONCE(range_fix);
+		if (i != c->rf_param) {
+			c->rf_param = i;
+			if (i >= 0 && i <= 3)
+				v4l2_ctrl_s_ctrl(c->c_rf, i);
+		}
 		i = READ_ONCE(hw_range);
-		if (i >= 0 && i <= 2 && i != c->hw_range_cur)
-			mz_set_hw_range(c, i);
+		if (i != c->hr_param) {
+			c->hr_param = i;
+			if (i >= 0 && i <= 2)
+				v4l2_ctrl_s_ctrl(c->c_hr, i);
+		}
+		mz_set_picture(c);
+		mz_update_status(c);
 	}
 	if (++c->tick % 7 == 0)
 		for (i = 0; i < NFN; i++)
@@ -922,7 +1014,7 @@ static void mz_frame(struct work_struct *w)
 		goto out;
 	}
 	t0 = ktime_get_ns();
-	mode = READ_ONCE(range_fix);
+	mode = READ_ONCE(c->range_mode);
 	c->range_fixed = mode == 2 || ((mode == 1 || mode == 3) &&
 					 !(c->stream_sig.sync_flags & SIG_RANGE_MASK));
 	if (c->range_fixed && mode == 3) {
@@ -1517,15 +1609,150 @@ err:
 	return ret;
 }
 
+/* ------------------------------------------------------------------ Controls */
+#define MZ_CID_BASE		(V4L2_CID_USER_BASE | 0x1f00)
+#define MZ_CID_RANGE_FIX	(MZ_CID_BASE + 0)
+#define MZ_CID_HW_RANGE		(MZ_CID_BASE + 1)
+#define MZ_CID_SIGNAL		(MZ_CID_BASE + 2)
+#define MZ_CID_SIG_WIDTH	(MZ_CID_BASE + 3)
+#define MZ_CID_SIG_HEIGHT	(MZ_CID_BASE + 4)
+#define MZ_CID_SIG_FPS		(MZ_CID_BASE + 5)
+#define MZ_CID_HDCP		(MZ_CID_BASE + 6)
+#define MZ_CID_SRC_RANGE	(MZ_CID_BASE + 7)
+#define MZ_CID_RANGE_STATE	(MZ_CID_BASE + 8)
+
+static const char * const mz_menu_range_fix[] = {
+	"Off", "By signal flags", "Always", "Flags + picture check", NULL };
+static const char * const mz_menu_hw_range[] = { "Bypass", "Shrink", "Expand", NULL };
+static const char * const mz_menu_hdcp[] = { "No", "Yes", NULL };
+static const char * const mz_menu_src_range[] = {
+	"No signal", "Limited / not stated", "Full (stated by source)", NULL };
+static const char * const mz_menu_range_state[] = {
+	"No stream", "Off", "On", "Off (picture is full range)", NULL };
+
+/* only stores the wanted values: pic_work writes the card, serialised with the signal query */
+static int mz_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct mz_card *c = container_of(ctrl->handler, struct mz_card, hdl);
+
+	switch (ctrl->id) {
+	case MZ_CID_HW_RANGE:
+		WRITE_ONCE(c->pic_req[0], ctrl->val);
+		break;
+	case V4L2_CID_BRIGHTNESS:
+		WRITE_ONCE(c->pic_req[1], ctrl->val);
+		break;
+	case V4L2_CID_CONTRAST:
+		WRITE_ONCE(c->pic_req[2], ctrl->val);
+		break;
+	case V4L2_CID_SATURATION:
+		WRITE_ONCE(c->pic_req[3], ctrl->val);
+		break;
+	case V4L2_CID_HUE:
+		WRITE_ONCE(c->pic_req[4], ctrl->val);
+		break;
+	case MZ_CID_RANGE_FIX:
+		WRITE_ONCE(c->range_mode, ctrl->val);
+		return 0;
+	default:
+		return 0;
+	}
+	if (!c->dead)
+		queue_work(c->wq, &c->pic_work);
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops mz_ctrl_ops = {
+	.s_ctrl = mz_s_ctrl,
+};
+
+static struct v4l2_ctrl *mz_ctrl_menu(struct mz_card *c, u32 id, const char *name,
+				      const char * const *items, int max, int def, bool ro)
+{
+	struct v4l2_ctrl_config cfg = {
+		.ops = &mz_ctrl_ops, .id = id, .name = name, .type = V4L2_CTRL_TYPE_MENU,
+		.max = max, .def = def, .qmenu = items,
+		.flags = ro ? V4L2_CTRL_FLAG_READ_ONLY : 0,
+	};
+
+	return v4l2_ctrl_new_custom(&c->hdl, &cfg, NULL);
+}
+
+static struct v4l2_ctrl *mz_ctrl_ro_int(struct mz_card *c, u32 id, const char *name, int max)
+{
+	struct v4l2_ctrl_config cfg = {
+		.ops = &mz_ctrl_ops, .id = id, .name = name, .type = V4L2_CTRL_TYPE_INTEGER,
+		.max = max, .step = 1, .flags = V4L2_CTRL_FLAG_READ_ONLY,
+	};
+
+	return v4l2_ctrl_new_custom(&c->hdl, &cfg, NULL);
+}
+
+/*
+ * Picture settings in the card (brightness, contrast, saturation, hue: 128 = neutral), the colour
+ * range options of range_fix and hw_range, and read-only status. Any V4L2 application shows them
+ * (OBS: source properties, qv4l2, v4l2-ctl -l); no root needed. The module parameters stay as
+ * defaults and, written at runtime, still take effect.
+ */
+static int mz_ctrls_init(struct mz_card *c)
+{
+	struct v4l2_ctrl_handler *h = &c->hdl;
+	struct v4l2_ctrl_config sig = {
+		.ops = &mz_ctrl_ops, .id = MZ_CID_SIGNAL, .name = "Signal",
+		.type = V4L2_CTRL_TYPE_STRING, .max = 63, .step = 1,
+		.flags = V4L2_CTRL_FLAG_READ_ONLY,
+	};
+	int rf = READ_ONCE(range_fix), hr = READ_ONCE(hw_range), i;
+
+	c->rf_param = rf;
+	c->hr_param = hr;
+	rf = clamp(rf, 0, 3);
+	hr = clamp(hr, 0, 2);
+	c->range_mode = rf;
+	c->pic_req[0] = hr;
+	c->pic_cur[0] = hr;			/* written by mz_init_peripherals */
+	for (i = 1; i < 5; i++)
+		c->pic_req[i] = c->pic_cur[i] = 0x80;
+
+	v4l2_ctrl_handler_init(h, 14);
+	v4l2_ctrl_new_std(h, &mz_ctrl_ops, V4L2_CID_BRIGHTNESS, 0, 255, 1, 128);
+	v4l2_ctrl_new_std(h, &mz_ctrl_ops, V4L2_CID_CONTRAST, 0, 255, 1, 128);
+	v4l2_ctrl_new_std(h, &mz_ctrl_ops, V4L2_CID_SATURATION, 0, 255, 1, 128);
+	v4l2_ctrl_new_std(h, &mz_ctrl_ops, V4L2_CID_HUE, 0, 255, 1, 128);
+	c->c_rf = mz_ctrl_menu(c, MZ_CID_RANGE_FIX, "Colour Range Correction", mz_menu_range_fix,
+			       3, rf, false);
+	c->c_hr = mz_ctrl_menu(c, MZ_CID_HW_RANGE, "Colour Range in Card", mz_menu_hw_range,
+			       2, hr, false);
+	c->c_sig = v4l2_ctrl_new_custom(h, &sig, NULL);
+	c->c_w = mz_ctrl_ro_int(c, MZ_CID_SIG_WIDTH, "Signal Width", 8192);
+	c->c_h = mz_ctrl_ro_int(c, MZ_CID_SIG_HEIGHT, "Signal Height", 4320);
+	c->c_fps = mz_ctrl_ro_int(c, MZ_CID_SIG_FPS, "Signal Frame Rate", 240);
+	c->c_hdcp = mz_ctrl_menu(c, MZ_CID_HDCP, "HDCP Active", mz_menu_hdcp, 1, 0, true);
+	c->c_srange = mz_ctrl_menu(c, MZ_CID_SRC_RANGE, "Source Range Flag", mz_menu_src_range,
+				   2, 0, true);
+	c->c_rstate = mz_ctrl_menu(c, MZ_CID_RANGE_STATE, "Range Correction State",
+				   mz_menu_range_state, 3, 0, true);
+	if (h->error) {
+		i = h->error;
+		v4l2_ctrl_handler_free(h);
+		return i;
+	}
+	c->vdev.ctrl_handler = h;
+	return 0;
+}
+
 /* ------------------------------------------------------------------ Card */
 static int mz_v4l2_init(struct mz_card *c)
 {
 	struct vb2_queue *q = &c->q;
 	int ret;
 
-	ret = v4l2_device_register(&c->main->pdev->dev, &c->v4l2);
+	ret = mz_ctrls_init(c);
 	if (ret)
 		return ret;
+	ret = v4l2_device_register(&c->main->pdev->dev, &c->v4l2);
+	if (ret)
+		goto err_ctrls;
 	mutex_init(&c->vlock);
 	INIT_LIST_HEAD(&c->bufs);
 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1555,6 +1782,9 @@ static int mz_v4l2_init(struct mz_card *c)
 		return 0;
 err:
 	v4l2_device_unregister(&c->v4l2);
+err_ctrls:
+	v4l2_ctrl_handler_free(&c->hdl);
+	c->vdev.ctrl_handler = NULL;
 	return ret;
 }
 
@@ -1624,8 +1854,9 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 			   c->sets ? div_u64(c->asm_ns, c->sets * 1000) : 0, div_u64(c->asm_ns_max, 1000));
 	for (i = 0; i < NFN; i++)
 		if (c->fn[i])
-			n += sysfs_emit_at(buf, n, "stripe%d %s frames %llu overruns %llu\n", c->fn[i]->pos,
-					   pci_name(c->fn[i]->pdev), c->fn[i]->frames, c->fn[i]->overruns);
+			n += sysfs_emit_at(buf, n, "stripe%d %s frames %llu overruns %llu recovered %llu\n",
+					   c->fn[i]->pos, pci_name(c->fn[i]->pdev), c->fn[i]->frames,
+					   c->fn[i]->overruns, c->fn[i]->recovered);
 	spin_unlock_irqrestore(&c->slock, fl);
 	return n;
 }
@@ -1703,6 +1934,7 @@ static void mz_card_teardown(struct mz_card *c)
 		vb2_video_unregister_device(&c->vdev);
 		v4l2_device_unregister(&c->v4l2);
 	}
+	cancel_work_sync(&c->pic_work);	/* no new control calls once the device is unregistered */
 	mutex_lock(&c->lock);
 	c->users = 0;
 	mz_stream_stop_locked(c);
@@ -1752,6 +1984,7 @@ static int mz_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	f->main = pdev->subsystem_device == 0x000b;
 	mutex_init(&f->cmd_lock);
 	init_completion(&f->cmd_done);
+	f->vidx = -1;
 
 	ret = pcim_enable_device(pdev);
 	if (ret)
@@ -1820,6 +2053,7 @@ static int mz_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 #endif
 		INIT_WORK(&c->init_work, mz_card_init);
 		INIT_DELAYED_WORK(&c->poll_work, mz_poll);
+		INIT_WORK(&c->pic_work, mz_pic_work);
 		INIT_WORK(&c->frame_work, mz_frame);
 		c->wq = alloc_ordered_workqueue("mz0380", WQ_HIGHPRI);
 		c->fwq = alloc_ordered_workqueue("mz0380-frame", WQ_HIGHPRI);
@@ -1868,6 +2102,7 @@ static void mz_remove(struct pci_dev *pdev)
 		list_del(&c->node);
 		destroy_workqueue(c->wq);
 		destroy_workqueue(c->fwq);
+		v4l2_ctrl_handler_free(&c->hdl);	/* no-op if it was never set up */
 		kfree(c);
 	}
 	mutex_unlock(&mz_cards_lock);
