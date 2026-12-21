@@ -8,11 +8,11 @@
 >   `echo 1 | sudo tee /sys/module/mz0380/parameters/edid_read` (own EDID; tested: the MCU firmware returns
 >   only zeros) or `echo 2` (monitor at the HDMI output; tested: valid EDID); result in the kernel log.
 > * `probe_mcu22=1` – logs MCU register 0x22 (tested: always zero on the MK.1).
-> * **V4L2 controls** (untested on hardware): brightness, contrast, saturation and hue in the card
+> * **V4L2 controls** (tested at 1440p120): brightness, contrast, saturation and hue in the card
 >   (MCU register 0x16, 128 = neutral), colour range correction (`range_fix`) and colour range in the
 >   card (`hw_range`) as menus, plus read-only status (signal, size, frame rate, HDCP, source range flag,
 >   state of the range correction). Shown by OBS (source properties), `qv4l2` and `v4l2-ctl -l`; no root needed.
-> * **Lost frame IRQ recovery** (always on, untested on hardware): an 8-hour run at 1440p120 lost about
+> * **Lost frame IRQ recovery** (always on, tested: 2 instead of ~50 lost frames in 10 minutes): an 8-hour run at 1440p120 lost about
 >   5 output frames per minute (0.07 %) because the main function sometimes misses a frame interrupt
 >   that arrives together with an audio or command interrupt. The driver now also checks the buffer index
 >   on every interrupt. Counted per stripe as `recovered` in the [stats file](#diagnostics).

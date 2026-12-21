@@ -237,6 +237,7 @@ struct mz_card {
 	bool ready, dead;
 	struct work_struct init_work;
 	struct delayed_work poll_work;
+	struct work_struct pic_work;	/* picture controls, same ordered queue as poll_work */
 	struct work_struct frame_work;
 	struct workqueue_struct *wq;	/* init and signal polling (sleeps) */
 	struct workqueue_struct *fwq;	/* frame assembly only, never blocked by polling */
@@ -246,7 +247,7 @@ struct mz_card {
 	bool mcu22_done;		/* probe_mcu22: already logged for this signal */
 	/*
 	 * MCU register 0x16 (I2C 0x64): range, brightness, contrast, saturation, hue.
-	 * pic_req is set by the V4L2 controls, mz_poll writes it to the card when it differs.
+	 * pic_req is set by the V4L2 controls, pic_work writes it to the card when it differs.
 	 */
 	u8 pic_req[5], pic_cur[5];
 	int range_mode;			/* range_fix of this card (V4L2 control) */
@@ -657,13 +658,24 @@ static void mz_set_picture(struct mz_card *c)
 
 		ret = mz_cmd(c->main, 0x1f, p, ARRAY_SIZE(p), a, 1000, true);
 	}
-	dev_info(&c->main->pdev->dev,
-		 "picture: range %s, brightness %u, contrast %u, saturation %u, hue %u: %d\n",
-		 v[0] == 2 ? "expand" : v[0] == 1 ? "shrink" : "bypass", v[1], v[2], v[3], v[4], ret);
-	if (!ret)
+	dev_dbg(&c->main->pdev->dev,
+		"picture: range %s, brightness %u, contrast %u, saturation %u, hue %u: %d\n",
+		v[0] == 2 ? "expand" : v[0] == 1 ? "shrink" : "bypass", v[1], v[2], v[3], v[4], ret);
+	if (!ret) {
 		memcpy(c->pic_cur, v, sizeof(v));
-	else
+	} else {
+		dev_warn(&c->main->pdev->dev, "picture settings not accepted by the card (%d)\n", ret);
 		memcpy(c->pic_req, c->pic_cur, sizeof(v));	/* don't retry every 150 ms */
+	}
+}
+
+/* one run writes the newest values, so dragging a slider never piles up commands */
+static void mz_pic_work(struct work_struct *w)
+{
+	struct mz_card *c = container_of(w, struct mz_card, pic_work);
+
+	if (!c->dead && !c->main->gone)
+		mz_set_picture(c);
 }
 
 /* status controls (read only), updated by mz_poll; the V4L2 core sends events on changes */
@@ -1765,7 +1777,7 @@ static const char * const mz_menu_src_range[] = {
 static const char * const mz_menu_range_state[] = {
 	"No stream", "Off", "On", "Off (picture is full range)", NULL };
 
-/* only stores the wanted values: mz_poll writes the card, serialised with the signal query */
+/* only stores the wanted values: pic_work writes the card, serialised with the signal query */
 static int mz_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct mz_card *c = container_of(ctrl->handler, struct mz_card, hdl);
@@ -1788,8 +1800,12 @@ static int mz_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case MZ_CID_RANGE_FIX:
 		WRITE_ONCE(c->range_mode, ctrl->val);
-		break;
+		return 0;
+	default:
+		return 0;
 	}
+	if (!c->dead)
+		queue_work(c->wq, &c->pic_work);
 	return 0;
 }
 
@@ -2065,6 +2081,7 @@ static void mz_card_teardown(struct mz_card *c)
 		vb2_video_unregister_device(&c->vdev);
 		v4l2_device_unregister(&c->v4l2);
 	}
+	cancel_work_sync(&c->pic_work);	/* no new control calls once the device is unregistered */
 	mutex_lock(&c->lock);
 	c->users = 0;
 	mz_stream_stop_locked(c);
@@ -2183,6 +2200,7 @@ static int mz_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 #endif
 		INIT_WORK(&c->init_work, mz_card_init);
 		INIT_DELAYED_WORK(&c->poll_work, mz_poll);
+		INIT_WORK(&c->pic_work, mz_pic_work);
 		INIT_WORK(&c->frame_work, mz_frame);
 		c->wq = alloc_ordered_workqueue("mz0380", WQ_HIGHPRI);
 		c->fwq = alloc_ordered_workqueue("mz0380-frame", WQ_HIGHPRI);
